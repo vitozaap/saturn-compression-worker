@@ -1,0 +1,12 @@
+services:
+  worker:
+    container_name: worker
+    image: ghcr.io/vitozaap/saturn-compression-worker:latest
+    restart: always
+    env_file: .env
+    networks: [saturn-net]
+    cpus: "1.5"
+
+networks:
+  saturn-net:
+    external: true

@@ -1,0 +1,14 @@
+node_modules
+dist
+.github
+README.md
+HANDOFF.md
+CLAUDE.md
+.env
+.env.example
+Dockerfile
+.gitignore
+src/db/generated
+compose.prod.yml
+coverage
+*.log
