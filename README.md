@@ -1,6 +1,6 @@
 # Saturn Compression Worker
 
-> **Saturn Video Compressor** Worker que consome a fila de jobs, comprime vídeos com ffmpeg e devolve o resultado pro object storage, publicando cada transição de status em tempo real.
+> **Squish Video Compressor** Worker que consome a fila de jobs, comprime vídeos com ffmpeg e devolve o resultado pro object storage, publicando cada transição de status em tempo real.
 
 [![Deploy](https://github.com/vitozaap/saturn-compression-worker/actions/workflows/deploy.yml/badge.svg)](https://github.com/vitozaap/saturn-compression-worker/actions/workflows/deploy.yml)
 [![Último commit](https://img.shields.io/github/last-commit/vitozaap/saturn-compression-worker)](https://github.com/vitozaap/saturn-compression-worker/commits)
