@@ -1,12 +1,12 @@
 
 # Download the dependencies
-FROM node:24-alpine as deps
+FROM node:24-alpine AS deps
 WORKDIR /deps
 COPY package*.json ./
 RUN npm ci 
 
 # Builds the image
-FROM node:24-alpine as builder
+FROM node:24-alpine AS builder
 WORKDIR /build
 COPY --from=deps /deps/node_modules ./node_modules
 COPY . .
@@ -14,7 +14,7 @@ RUN npm run build
 RUN npm prune --omit=dev
 
 # Runs the app
-FROM node:24-alpine as runner
+FROM node:24-alpine AS runner
 WORKDIR /worker
 ENV NODE_ENV=production
 
