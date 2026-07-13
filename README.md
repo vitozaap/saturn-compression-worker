@@ -1,4 +1,4 @@
-# Saturn Compression Worker 🪐
+# Saturn Compression Worker
 
 > **Saturn Video Compressor** Worker que consome a fila de jobs, comprime vídeos com ffmpeg e devolve o resultado pro object storage, publicando cada transição de status em tempo real.
 
