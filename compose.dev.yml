@@ -1,0 +1,15 @@
+services:
+  worker:
+    container_name: worker
+    
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: always
+    env_file: .env.local
+    networks: [saturn-net]
+    cpus: "3"
+
+networks:
+  saturn-net:
+    external: true
