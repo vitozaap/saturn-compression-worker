@@ -28,6 +28,10 @@ export function runFfmpeg(input: string, args: string[], output: string): Promis
                 "-y",                 // overwrite output (a retry may have left one)
                 "-i", input,
                 ...args,
+                // Cap x264 threads to the container's cpu quota (compose cpus: "2").
+                // Without this ffmpeg spawns threads for every host core and
+                // concurrent jobs thrash; a lone job still gets both cores.
+                "-threads", "2",
                 output,
             ],
             { stdio: ["ignore", "ignore", "pipe"] },
