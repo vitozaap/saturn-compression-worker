@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { COMPRESSIONS_QUEUE } from "./config/constants"
+import { env } from "./config/env"
 import { pool, workerQeueConn, statusQeueConn } from "./db/connections"
 import { claimJob, finalize, markFailed } from "./db/queries"
 import { publish } from "./db/publisher"
@@ -64,7 +65,7 @@ async function processJob(job: Job<JobData>): Promise<void> {
 
 const worker = new Worker<JobData>(COMPRESSIONS_QUEUE, processJob, {
     connection: workerQeueConn,
-    concurrency: 1,
+    concurrency: env.WORKER_CONCURRENCY,
 })
 
 worker.on("failed", (job, err) => {

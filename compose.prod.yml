@@ -5,7 +5,7 @@ services:
     restart: always
     env_file: .env
     networks: [saturn-net]
-    cpus: "1.5"
+    cpus: "2"
 
 networks:
   saturn-net:

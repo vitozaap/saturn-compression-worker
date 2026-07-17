@@ -10,6 +10,8 @@ const envSchema = z.object({
     MINIO_USER: z.string().nonempty(),
     MINIO_PASSWORD: z.string().nonempty(),
     BUCKET: z.string().nonempty(),
+    // How many jobs this worker runs at once. Keep <= the compose cpus limit.
+    WORKER_CONCURRENCY: z.coerce.number().int().positive().default(1),
 })
 
 export const env = envSchema.parse(process.env)
