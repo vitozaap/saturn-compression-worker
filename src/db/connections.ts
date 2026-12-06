@@ -14,5 +14,3 @@ export const workerQeueConn = new Redis(env.WORKER_QUEUE_URL, {
     maxRetriesPerRequest: null,
 })
 
-export const statusQeueConn = new Redis(env.STATUS_QUEUE_URL)
-
