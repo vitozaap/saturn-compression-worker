@@ -42,18 +42,43 @@ jobs:
                   source: compose.prod.yml
                   target: ~/saturn-worker
 
+            # The queue Redis lives in this repo (the API runs off-box). Same
+            # ~/saturn-queue directory as before so the data volume is reused.
+            - name: Copy queue files into VPS over SSH
+              uses: appleboy/scp-action@v1
+              with:
+                  host: ${{ secrets.VPS_HOST }}
+                  username: ${{ secrets.VPS_USER }}
+                  key: ${{ secrets.VPS_SSH_KEY }}
+                  source: "compose.queue.yml,redis/redis.conf,redis/entrypoint.sh"
+                  target: ~/saturn-queue
+
             - name: Deploy over SSH
               uses: appleboy/ssh-action@v1
               env:
                   WORKER_ENV: ${{ secrets.WORKER_ENV }}
+                  QUEUE_ENV: ${{ secrets.QUEUE_ENV }}
                   GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
               with:
                   host: ${{ secrets.VPS_HOST }}
                   username: ${{ secrets.VPS_USER }}
                   key: ${{ secrets.VPS_SSH_KEY }}
-                  envs: WORKER_ENV,GHCR_TOKEN
+                  envs: WORKER_ENV,QUEUE_ENV,GHCR_TOKEN
                   script: |
+                      set -e
                       echo "$GHCR_TOKEN" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+                      docker network inspect saturn-net >/dev/null 2>&1 || docker network create saturn-net
+
+                      # Queue first: the worker connects to it on start.
+                      cd ~/saturn-queue
+                      printf '%s' "$QUEUE_ENV" > .env
+                      chmod 600 .env
+                      test -f tls/redis.crt || { echo "missing ~/saturn-queue/tls (run scripts/redis-tls.sh)"; exit 1; }
+                      # Changes in config/entrypoint/.env recreate the container
+                      # (label in compose.queue.yml); otherwise it keeps running.
+                      export QUEUE_CONFIG_HASH=$(cat compose.queue.yml redis/redis.conf redis/entrypoint.sh .env | sha256sum | cut -c1-16)
+                      docker compose -f compose.queue.yml up -d --wait
+
                       cd ~/saturn-worker
                       printf '%s' "$WORKER_ENV" > .env
                       chmod 600 .env

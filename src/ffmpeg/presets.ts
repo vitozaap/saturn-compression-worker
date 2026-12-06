@@ -19,6 +19,7 @@ const CONFIG: Record<Preset, PresetConfig> = {
 }
 
 function buildArgs(cfg: PresetConfig): string[] {
+    // biome-ignore format: keep each ffmpeg flag on the same line as its value
     const args = [
         "-c:v", "libx264",
         "-preset", cfg.x264Preset,
@@ -35,6 +36,7 @@ function buildArgs(cfg: PresetConfig): string[] {
     } else {
         args.push("-vf", "scale='trunc(iw/2)*2':'trunc(ih/2)*2'")
     }
+    // biome-ignore format: keep each ffmpeg flag on the same line as its value
     args.push(
         "-c:a", "aac",
         "-b:a", cfg.audioBitrate,

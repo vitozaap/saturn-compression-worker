@@ -6,7 +6,7 @@ Guidance for working in this repository (the **worker** of the Saturn Video Comp
 
 The **compression worker** (data plane) of the Saturn video compressor. It consumes a **BullMQ** queue, downloads the source video from object storage, runs **ffmpeg** to compress it, uploads the result back, and updates the compression row in Postgres.
 
-It is a **separate repo** from the control-plane API (`saturn-api`). This worker runs on the same VPS as the API, MinIO, and the queue Redis.
+It is a **separate repo** from the control-plane API (`saturn-api`). This worker and the queue Redis run on the VPS (Oracle); the API runs on Railway; object storage is Cloudflare R2.
 
 ## Relationship to the API (`saturn-api`)
 
@@ -15,21 +15,30 @@ It is a **separate repo** from the control-plane API (`saturn-api`). This worker
 - The two communicate only through shared **contracts** (never import each other's code):
   - **Queue:** BullMQ queue name `"compressions"`, job payload `{ compressionId: string }`.
   - **Database:** the Postgres `Compression` table. The **API owns the schema and migrations** — this worker only reads/updates rows, and **never runs migrations**.
-  - **SSE wake:** the worker `PUBLISH`es to Redis channel `compression:{id}` on each status transition so the API's SSE stream updates.
+  - **Queue events (SSE):** the API listens to the queue's BullMQ `QueueEvents` to feed its SSE stream — there is **no pub/sub**. The worker's side of that contract:
+    - `job.updateProgress(n)`, `n` an integer in 0–100, **right after the claim** (that is what flips the client to `PROCESSING`) and during the encode (`src/progress.ts`).
+    - The row must hold the final state **before** the processor returns/throws: BullMQ emits `completed`/`failed` at that moment and the API reads the row on those events. `finalize`/`markFailed` therefore always run before returning/rethrowing.
 
 ## Tech stack
 
 - **Runtime/language:** Node.js + TypeScript, **CommonJS** (`"type": "commonjs"`). Relative imports are **extensionless** (`"./db"`, not `"./db.js"`).
 - **Queue:** `bullmq` (consume) + `ioredis`.
 - **Database:** **`pg`** (native driver, raw SQL — no Prisma). The DB surface is tiny (3 queries), so a generated client / schema duplication isn't worth it.
-- **Object storage:** `@aws-sdk/client-s3` + `@aws-sdk/lib-storage` (MinIO is S3-compatible; streaming up/download for large files).
+- **Object storage:** Cloudflare R2 through its S3 API — `@aws-sdk/client-s3` + `@aws-sdk/lib-storage` (streaming up/download for large files). Client in `src/db/s3.ts`: `region: "auto"`, path-style, checksums only `WHEN_REQUIRED` (R2's checksum support differs from S3's).
 - **ffmpeg:** `ffmpeg-static` binary, spawned via `child_process` (no wrapper lib).
 - **Validation:** `zod` (env). **Errors:** `@sentry/node`.
+- **Lint/format:** Biome (`biome.jsonc`) — 4 spaces, no semicolons, double quotes, 120 cols; only TS/JS/JSON formatted (Markdown/YAML off, JSON at 2 spaces); organize-imports off. ffmpeg argument arrays carry `// biome-ignore format` so each flag stays next to its value — keep that when adding args.
 
-## Two Redis instances
+## Redis
 
-- **`REDIS_QUEUE_URL`** — self-hosted Redis on the VPS, for **BullMQ**. (Note: the API calls this same instance `QUEUE_REDIS_URL` — keep in mind when wiring env.) BullMQ is chatty, so it must run on free local Redis, not a per-command billed one.
-- **`REDIS_URL`** — **Upstash**, used only for **pub/sub**. The worker `PUBLISH`es status changes here; the API subscribes for its SSE stream. Low command volume.
+A single self-hosted Redis on the VPS, **owned and deployed by this repo** (`compose.queue.yml`, `redis/`). It carries the jobs, the progress and the `completed`/`failed` events. There is no Upstash / pub/sub anymore.
+
+- **Two listeners** (`redis/redis.conf`): `6379` plaintext, **only on the `saturn-net` Docker network** (not published) — the worker uses it (`WORKER_QUEUE_URL=redis://worker:<pass>@redis:6379`); `6380` **TLS**, published on the host — the API (Railway) uses it (`rediss://api:<pass>@<host>:6380`, the API's `REDIS_QUEUE_URL` + `REDIS_TLS_CA`).
+- **TLS with a private CA** (`scripts/redis-tls.sh`): the server cert is signed by our own CA; the API trusts that CA (`REDIS_TLS_CA`), no Let's Encrypt/port 80/renewal involved. Server cert valid 825 days — regenerate with the same script (it reuses `ca.key`) before it expires. `ca.key` stays **offline**; only `ca.crt`, `redis.crt`, `redis.key` go to `~/saturn-queue/tls/` on the VPS.
+- **ACL** (`redis/entrypoint.sh`, generated at start from `REDIS_API_PASSWORD` / `REDIS_WORKER_PASSWORD`): users `api` and `worker`, keys `~bull:*`, `+@all -@dangerous +info` (BullMQ reads `INFO` on connect). The `default` user is **off** — no unauthenticated access on either port. Verified with BullMQ (producer, `QueueEvents`, worker, progress, retries) over TLS.
+- `maxmemory-policy noeviction` + AOF: an evicted lock/job key corrupts the queue.
+- **Deploy:** the workflow copies the queue files to `~/saturn-queue` (same directory as before — the data volume is `saturn-queue_redis`), writes `.env` from the `QUEUE_ENV` secret (see `.env.queue.example`), and runs `docker compose -f compose.queue.yml up -d --wait` before the worker. A hash of config + entrypoint + `.env` is set as a label, so any change to them recreates the container; otherwise it keeps running untouched.
+- **BullMQ events, as observed on 5.80:** a failed attempt that will be retried emits `delayed` (with backoff), not `failed`; `failed` comes only on the last attempt, followed by `retries-exhausted`.
 
 ## Data model (owned by the API)
 
@@ -65,25 +74,34 @@ Three presets, chosen at request time on the API and stored on the row (`preset`
 
 1. BullMQ `Worker` receives `{ compressionId }` from the `compressions` queue.
 2. `claimJob(id)` → guarded `QUEUED/PROCESSING → PROCESSING`, returns `{ sourceKey, preset, userId }` or `null` (skip duplicate).
-3. `publish(id)` → SSE shows `PROCESSING`.
-4. Download `sourceKey` from MinIO to a temp file.
-5. Pick ffmpeg args by `preset`; run `ffmpeg` (with CPU limit, timeout/kill).
-6. Upload the output to `compressed/{userId}/{compressionId}` (streaming); read its size.
-7. `finalize({ compressionId, outputKey, outputSize })` → `COMPLETED`.
-8. `publish(id)` → SSE shows `COMPLETED`.
+3. `job.updateProgress(0)` → SSE shows `PROCESSING`.
+4. Download `sourceKey` from R2 to a temp file.
+5. Probe the source duration (`src/ffmpeg/probe.ts`).
+6. Pick ffmpeg args by `preset`; run `ffmpeg` (with CPU limit, timeout/kill). ffmpeg's `-progress pipe:1` gives the encoded time → `job.updateProgress(encoded / duration)`.
+7. Upload the output to `compressed/{userId}/{compressionId}` (streaming); read its size.
+8. `finalize({ compressionId, outputKey, outputSize })` → `COMPLETED`. Returning makes BullMQ emit `completed` → SSE shows `COMPLETED`.
 9. `finally`: delete temp files.
 
-On any error: `Sentry.captureException`; on the **last** BullMQ attempt, `markFailed(id, message)` + `publish(id)`; rethrow so BullMQ handles retry/backoff.
+On any error: on the **last** BullMQ attempt, `markFailed(id, message)`; rethrow so BullMQ handles retry/backoff (and emits `failed`).
+
+### Progress
+
+- **Duration:** `ffmpeg-static` has no ffprobe, so `probe.ts` runs `ffmpeg -i <input>` (header only, exits with an expected error) and parses `Duration:`. Unknown duration (`N/A`, probe failure) → no live progress, the client just sees `PROCESSING` until the end.
+- **Encode:** `runFfmpeg(..., onProgress)` adds `-nostats -progress pipe:1` and reads `out_time_us` from stdout. Without `onProgress`, stdout stays ignored (a pipe nobody reads would stall ffmpeg).
+- **Reporter** (`src/progress.ts`): integer percent, sent only when it changes and at most once per second, **capped at 99** (100 is the `COMPLETED` status, after upload + finalize). Fire-and-forget: a Redis error is logged and never fails the job.
+- Progress covers the encode only; during download it sits at 0 and during upload at 99. With R2 both now go over the internet, so large files spend noticeable time there — a candidate for per-phase progress.
 
 ## Runtime sizing (VPS)
 
-The VPS has **2 vCPU / 12 GB**. Run **1 worker, concurrency 1** — concurrent ffmpeg on 2 cores just contend. Cap the worker's CPU (`cpus: "1.5"` in compose + `nice`, and/or ffmpeg `-threads`) so the API and MinIO stay responsive. Clean temp files always; watch `/tmp` disk for large sources.
+The VPS has **2 vCPU / 12 GB**. Run **1 worker, concurrency 1** — concurrent ffmpeg on 2 cores just contend. Cap the worker's CPU (`cpus: "1.5"` in compose + `nice`, and/or ffmpeg `-threads`) so the API and Redis stay responsive. Clean temp files always; watch `/tmp` disk for large sources.
 
 ## Project structure
 
 - `src/config/` — `env.ts` (zod), `constants.ts` (queue name), `types.ts`
-- `src/db/` — `db.ts` (pg `Pool` + ioredis pub client), `queries.ts` (`claimJob`/`finalize`/`markFailed`), `publisher.ts`
-- `src/index.ts` — BullMQ `Worker` wiring
+- `src/db/` — `connections.ts` (pg `Pool` + BullMQ ioredis connection), `queries.ts` (`claimJob`/`finalize`/`markFailed`), `s3.ts` (streaming download/upload)
+- `src/ffmpeg/` — `presets.ts`, `spawn.ts` (run + timeout + nice + progress), `probe.ts` (source duration)
+- `src/progress.ts` — throttled `job.updateProgress` reporter
+- `src/index.ts` — BullMQ `Worker` wiring + job flow + graceful shutdown
 
 ## Common commands
 
@@ -92,16 +110,23 @@ npm run dev        # node --watch + tsx, loads .env
 npm run build      # tsc -> dist/
 npm run start      # node dist/index.js
 npm run typecheck  # tsc --noEmit
+npm run lint       # biome lint
+npm run format     # biome format --write
+npm run check      # biome check --write (format + safe lint fixes)
 ```
 
 ## Environment variables
 
 ```
-REDIS_QUEUE_URL   # VPS Redis for BullMQ
-REDIS_URL         # Upstash, pub/sub
-DATABASE_URL      # same Postgres as the API (SSL for Neon: sslmode=require)
-# S3/MinIO (to add): S3_ENDPOINT, MINIO_USER, MINIO_PASSWORD, BUCKET
+WORKER_QUEUE_URL    # VPS Redis: redis://worker:<REDIS_WORKER_PASSWORD>@redis:6379 (internal, no TLS)
+DATABASE_URL        # same Postgres as the API (SSL for Neon: sslmode=require)
+S3_ENDPOINT         # R2: https://<ACCOUNT_ID>.r2.cloudflarestorage.com (no bucket)
+BUCKET              # R2 bucket (dev uses its own bucket)
+S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY  # R2 API token, Object Read & Write on BUCKET
+WORKER_CONCURRENCY  # default 1
 ```
+
+The queue Redis reads `~/saturn-queue/.env` (`QUEUE_ENV` secret): `REDIS_API_PASSWORD`, `REDIS_WORKER_PASSWORD` — see `.env.queue.example`.
 
 ## Git workflow
 
@@ -110,4 +135,4 @@ DATABASE_URL      # same Postgres as the API (SSL for Neon: sslmode=require)
 
 ## Current status
 
-Work in progress — see **`HANDOFF.md`** for exactly what's built, known bugs, and the remaining checklist before starting a session.
+The job flow is built and deployed. `HANDOFF.md` is a historical snapshot from the scaffolding phase (2026-07-13) — this file is the source of truth.
