@@ -1,5 +1,7 @@
 # HANDOFF — Saturn Compression Worker
 
+> **Historical snapshot (2026-07-13), out of date.** Everything below predates the built worker. Notably, status no longer goes through an Upstash pub/sub `PUBLISH`: the API's SSE is fed by BullMQ queue events (`job.updateProgress` + `completed`/`failed`). See `CLAUDE.md` for the current state.
+
 Snapshot to resume work in a fresh session without losing context. Last updated **2026-07-13**.
 Read `CLAUDE.md` first for the project definition; this file is the *current state + plan*.
 

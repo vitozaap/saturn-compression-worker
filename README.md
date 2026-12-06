@@ -1,6 +1,6 @@
 # Saturn Compression Worker
 
-> **Squish Video Compressor** Worker que consome a fila de jobs, comprime vídeos com ffmpeg e devolve o resultado pro object storage, publicando cada transição de status em tempo real.
+> **Squish Video Compressor** Worker que consome a fila de jobs, comprime vídeos com ffmpeg e devolve o resultado pro object storage, reportando o progresso em tempo real.
 
 [![Deploy](https://github.com/vitozaap/saturn-compression-worker/actions/workflows/deploy.yml/badge.svg)](https://github.com/vitozaap/saturn-compression-worker/actions/workflows/deploy.yml)
 [![Último commit](https://img.shields.io/github/last-commit/vitozaap/saturn-compression-worker)](https://github.com/vitozaap/saturn-compression-worker/commits)
@@ -13,7 +13,7 @@ Usado em conjunto com [saturn-api](https://github.com/vitozaap/saturn-api). Os d
 |----------|-------|
 | Fila BullMQ | `"compressions"`, payload `{ compressionId }` |
 | Banco | tabela `Compression` (a API é dona do schema e das migrations; o worker só lê/atualiza) |
-| Pub/sub | canal Redis `compression:{id}` a cada transição de status (acorda o SSE da API) |
+| Eventos da fila | `job.updateProgress(n)` (0–100) logo após o claim e durante o encode; `completed`/`failed` emitidos pelo BullMQ. A API escuta via `QueueEvents` e repassa pelo SSE |
 
 ## Como funciona
 
@@ -21,11 +21,14 @@ Usado em conjunto com [saturn-api](https://github.com/vitozaap/saturn-api). Os d
 flowchart LR
     Q[BullMQ<br/>fila compressions] -->|"{ compressionId }"| C[claim<br/>UPDATE guardado]
     C -->|null = duplicado, skip| X[fim]
-    C --> D[download fonte<br/>MinIO → disco, streaming]
-    D --> F[ffmpeg<br/>preset HIGH/MID/LOW]
+    C --> P0[updateProgress 0]
+    P0 --> D[download fonte<br/>MinIO → disco, streaming]
+    D --> PR[probe da duração]
+    PR --> F[ffmpeg<br/>preset HIGH/MID/LOW]
+    F -.->|-progress| P[updateProgress n]
     F --> U[upload resultado<br/>disco → MinIO, multipart]
     U --> Z[finalize<br/>COMPLETED + outputSize]
-    Z --> P[PUBLISH compression:id]
+    Z --> E[BullMQ emite completed]
 ```
 
 Por job:
@@ -33,15 +36,16 @@ Por job:
 1. **Claim idempotente** roda `UPDATE ... SET status = 'PROCESSING' WHERE id = $1 AND status IN ('QUEUED','PROCESSING') RETURNING ...`. Se não retorna row, o job é uma entrega duplicada (já `COMPLETED`/`FAILED`) e é ignorado. `PROCESSING` entra no guard pra permitir retry do BullMQ re-entrar no mesmo job.
 2. **Download streaming** fonte vai do MinIO direto pro disco usando `pipeline()`; o vídeo nunca é bufferizado inteiro na RAM (pode ter fontes muito grandes).
 3. **ffmpeg** Usado via binário do `ffmpeg-static` via `child_process.spawn`, com timeout de 30 min + `SIGKILL` (input corrompido não pode segurar o slot pra sempre), prioridade reduzida (`nice`) pra não precarizar performance de API/MinIO na mesma VPS.
-4. **Upload multipart streaming** pelo package `@aws-sdk/lib-storage` sobe o resultado sem bufferizar.
-5. **Finalize** seta status `COMPLETED` + `outputKey`/`outputSize` (`BigInt` — tamanho de vídeo estoura `Number`).
-6. **Falha** seta status `FAILED` caso seja na **última tentativa** do BullMQ (3 attempts, backoff exponencial) e o erro é relançado pro BullMQ gerenciar o retry.
-7. **Sempre** temp files deletados no `finally`, com `Promise.allSettled` pra nunca mascarar o erro real do job.
+4. **Progresso** — a duração da fonte vem de `ffmpeg -i` (o `ffmpeg-static` não traz ffprobe); durante o encode, `-progress pipe:1` dá o tempo já codificado e o worker manda `job.updateProgress(%)`: só quando o inteiro muda, no máximo 1x por segundo, travado em 99 (o 100 é o `COMPLETED`). Sem duração conhecida, segue sem progresso.
+5. **Upload multipart streaming** pelo package `@aws-sdk/lib-storage` sobe o resultado sem bufferizar.
+6. **Finalize** seta status `COMPLETED` + `outputKey`/`outputSize` (`BigInt` — tamanho de vídeo estoura `Number`). Só depois disso o job retorna e o BullMQ emite `completed`, então a API já lê a row no estado final.
+7. **Falha** seta status `FAILED` caso seja na **última tentativa** do BullMQ (3 attempts, backoff exponencial) e o erro é relançado pro BullMQ gerenciar o retry.
+8. **Sempre** temp files deletados no `finally`, com `Promise.allSettled` pra nunca mascarar o erro real do job.
 
 **Robustez:**
 
 - **Graceful shutdown** — `SIGTERM`/`SIGINT` → `worker.close()` espera o encode em andamento terminar antes de derrubar o processo (deploy nunca mata um job no meio), depois drena pool do Postgres e conexões Redis.
-- **Publish best-effort** caso tenha falha no pub/sub de status, não vai derrubar o worker (Status atrasa mas o job continua).
+- **Progresso best-effort** — falha no `updateProgress` só é logada, nunca derruba nem atrasa o encode.
 - **`concurrency: 1`** decisão consciente pra VPS pois tem apenas 2 vCPU: dois ffmpeg simultâneos brigam pelos mesmos cores e ambos ficam mais lentos.
 
 ## Presets de compressão
@@ -66,7 +70,7 @@ Nomeados por qualidade de saída (libx264 — x265 é caro demais pra 2 vCPU). S
 | Validação | [zod](https://zod.dev/) (env fail-fast no boot) |
 | Deploy | Docker multi-stage → [ghcr.io](https://ghcr.io) → VPS ARM via GitHub Actions |
 
-**Dois Redis:** BullMQ dispara muitos comandos, então usa Redis self-hosted na VPS (`WORKER_QUEUE_URL`); o pub/sub de status usa Upstash (`STATUS_QUEUE_URL`), que cobra por comando mas tem volume bem mais baixo.
+**Um Redis só:** o Redis self-hosted na VPS (`WORKER_QUEUE_URL`) carrega os jobs, o progresso e os eventos que alimentam o SSE da API. Não tem mais pub/sub nem Upstash.
 
 ## Rodando localmente
 
@@ -85,8 +89,7 @@ npm run dev
 
 | Variável | Descrição |
 |----------|-----------|
-| `WORKER_QUEUE_URL` | Redis do BullMQ (`redis://redis:6379` na VPS) |
-| `STATUS_QUEUE_URL` | Redis do pub/sub de status (Upstash) |
+| `WORKER_QUEUE_URL` | Redis do BullMQ: jobs, progresso e eventos (`redis://redis:6379` na VPS) |
 | `DATABASE_URL` | Postgres compartilhado com a API (`sslmode=require` no Neon) |
 | `S3_ENDPOINT` | MinIO (`http://minio:9000` interno na rede Docker) |
 | `MINIO_USER` / `MINIO_PASSWORD` | Credenciais do MinIO |
@@ -115,13 +118,14 @@ O container entra na rede externa `saturn-net`, compartilhada com API, MinIO e R
 src/
 ├── config/        # env (zod), constantes da fila, types compartilhados
 ├── db/
-│   ├── connections.ts   # pg Pool + 2 conexões ioredis
+│   ├── connections.ts   # pg Pool + conexão ioredis do BullMQ
 │   ├── queries.ts       # claimJob / finalize / markFailed (SQL centralizado)
-│   ├── publisher.ts     # PUBLISH compression:{id}
 │   └── s3.ts            # download/upload streaming (MinIO)
 ├── ffmpeg/
 │   ├── presets.ts       # args por preset (HIGH/MID/LOW)
-│   └── spawn.ts         # spawn + timeout + nice + captura de stderr
+│   ├── probe.ts         # duração da fonte (ffmpeg -i)
+│   └── spawn.ts         # spawn + timeout + nice + stderr + -progress
+├── progress.ts    # job.updateProgress com throttle (0–99)
 └── index.ts       # BullMQ Worker: fluxo do job + graceful shutdown
 ```
 

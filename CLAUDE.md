@@ -15,7 +15,9 @@ It is a **separate repo** from the control-plane API (`saturn-api`). This worker
 - The two communicate only through shared **contracts** (never import each other's code):
   - **Queue:** BullMQ queue name `"compressions"`, job payload `{ compressionId: string }`.
   - **Database:** the Postgres `Compression` table. The **API owns the schema and migrations** — this worker only reads/updates rows, and **never runs migrations**.
-  - **SSE wake:** the worker `PUBLISH`es to Redis channel `compression:{id}` on each status transition so the API's SSE stream updates.
+  - **Queue events (SSE):** the API listens to the queue's BullMQ `QueueEvents` to feed its SSE stream — there is **no pub/sub**. The worker's side of that contract:
+    - `job.updateProgress(n)`, `n` an integer in 0–100, **right after the claim** (that is what flips the client to `PROCESSING`) and during the encode (`src/progress.ts`).
+    - The row must hold the final state **before** the processor returns/throws: BullMQ emits `completed`/`failed` at that moment and the API reads the row on those events. `finalize`/`markFailed` therefore always run before returning/rethrowing.
 
 ## Tech stack
 
@@ -26,10 +28,9 @@ It is a **separate repo** from the control-plane API (`saturn-api`). This worker
 - **ffmpeg:** `ffmpeg-static` binary, spawned via `child_process` (no wrapper lib).
 - **Validation:** `zod` (env). **Errors:** `@sentry/node`.
 
-## Two Redis instances
+## Redis
 
-- **`REDIS_QUEUE_URL`** — self-hosted Redis on the VPS, for **BullMQ**. (Note: the API calls this same instance `QUEUE_REDIS_URL` — keep in mind when wiring env.) BullMQ is chatty, so it must run on free local Redis, not a per-command billed one.
-- **`REDIS_URL`** — **Upstash**, used only for **pub/sub**. The worker `PUBLISH`es status changes here; the API subscribes for its SSE stream. Low command volume.
+A single self-hosted Redis on the VPS, **`WORKER_QUEUE_URL`** (the API calls the same instance `REDIS_QUEUE_URL`). It carries the jobs, the progress and the `completed`/`failed` events. There is no Upstash / pub/sub anymore.
 
 ## Data model (owned by the API)
 
@@ -65,15 +66,22 @@ Three presets, chosen at request time on the API and stored on the row (`preset`
 
 1. BullMQ `Worker` receives `{ compressionId }` from the `compressions` queue.
 2. `claimJob(id)` → guarded `QUEUED/PROCESSING → PROCESSING`, returns `{ sourceKey, preset, userId }` or `null` (skip duplicate).
-3. `publish(id)` → SSE shows `PROCESSING`.
+3. `job.updateProgress(0)` → SSE shows `PROCESSING`.
 4. Download `sourceKey` from MinIO to a temp file.
-5. Pick ffmpeg args by `preset`; run `ffmpeg` (with CPU limit, timeout/kill).
-6. Upload the output to `compressed/{userId}/{compressionId}` (streaming); read its size.
-7. `finalize({ compressionId, outputKey, outputSize })` → `COMPLETED`.
-8. `publish(id)` → SSE shows `COMPLETED`.
+5. Probe the source duration (`src/ffmpeg/probe.ts`).
+6. Pick ffmpeg args by `preset`; run `ffmpeg` (with CPU limit, timeout/kill). ffmpeg's `-progress pipe:1` gives the encoded time → `job.updateProgress(encoded / duration)`.
+7. Upload the output to `compressed/{userId}/{compressionId}` (streaming); read its size.
+8. `finalize({ compressionId, outputKey, outputSize })` → `COMPLETED`. Returning makes BullMQ emit `completed` → SSE shows `COMPLETED`.
 9. `finally`: delete temp files.
 
-On any error: `Sentry.captureException`; on the **last** BullMQ attempt, `markFailed(id, message)` + `publish(id)`; rethrow so BullMQ handles retry/backoff.
+On any error: on the **last** BullMQ attempt, `markFailed(id, message)`; rethrow so BullMQ handles retry/backoff (and emits `failed`).
+
+### Progress
+
+- **Duration:** `ffmpeg-static` has no ffprobe, so `probe.ts` runs `ffmpeg -i <input>` (header only, exits with an expected error) and parses `Duration:`. Unknown duration (`N/A`, probe failure) → no live progress, the client just sees `PROCESSING` until the end.
+- **Encode:** `runFfmpeg(..., onProgress)` adds `-nostats -progress pipe:1` and reads `out_time_us` from stdout. Without `onProgress`, stdout stays ignored (a pipe nobody reads would stall ffmpeg).
+- **Reporter** (`src/progress.ts`): integer percent, sent only when it changes and at most once per second, **capped at 99** (100 is the `COMPLETED` status, after upload + finalize). Fire-and-forget: a Redis error is logged and never fails the job.
+- Progress covers the encode only; download/upload are fast (MinIO is on the same VPS) and sit at 0 / 99.
 
 ## Runtime sizing (VPS)
 
@@ -82,8 +90,10 @@ The VPS has **2 vCPU / 12 GB**. Run **1 worker, concurrency 1** — concurrent f
 ## Project structure
 
 - `src/config/` — `env.ts` (zod), `constants.ts` (queue name), `types.ts`
-- `src/db/` — `db.ts` (pg `Pool` + ioredis pub client), `queries.ts` (`claimJob`/`finalize`/`markFailed`), `publisher.ts`
-- `src/index.ts` — BullMQ `Worker` wiring
+- `src/db/` — `connections.ts` (pg `Pool` + BullMQ ioredis connection), `queries.ts` (`claimJob`/`finalize`/`markFailed`), `s3.ts` (streaming download/upload)
+- `src/ffmpeg/` — `presets.ts`, `spawn.ts` (run + timeout + nice + progress), `probe.ts` (source duration)
+- `src/progress.ts` — throttled `job.updateProgress` reporter
+- `src/index.ts` — BullMQ `Worker` wiring + job flow + graceful shutdown
 
 ## Common commands
 
@@ -97,10 +107,10 @@ npm run typecheck  # tsc --noEmit
 ## Environment variables
 
 ```
-REDIS_QUEUE_URL   # VPS Redis for BullMQ
-REDIS_URL         # Upstash, pub/sub
-DATABASE_URL      # same Postgres as the API (SSL for Neon: sslmode=require)
-# S3/MinIO (to add): S3_ENDPOINT, MINIO_USER, MINIO_PASSWORD, BUCKET
+WORKER_QUEUE_URL    # VPS Redis: BullMQ (jobs, progress, events)
+DATABASE_URL        # same Postgres as the API (SSL for Neon: sslmode=require)
+S3_ENDPOINT, MINIO_USER, MINIO_PASSWORD, BUCKET
+WORKER_CONCURRENCY  # default 1
 ```
 
 ## Git workflow
@@ -110,4 +120,4 @@ DATABASE_URL      # same Postgres as the API (SSL for Neon: sslmode=require)
 
 ## Current status
 
-Work in progress — see **`HANDOFF.md`** for exactly what's built, known bugs, and the remaining checklist before starting a session.
+The job flow is built and deployed. `HANDOFF.md` is a historical snapshot from the scaffolding phase (2026-07-13) — this file is the source of truth.
