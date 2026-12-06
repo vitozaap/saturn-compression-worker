@@ -2,7 +2,7 @@ import type { FinalizeParams, MarkFailedParams } from "../config/types"
 import { pool } from "./connections"
 
 // Updates the database saying that the specific Id is being processed
-// Also returns sourceKey, preset, userId. Those will be used later  
+// Also returns sourceKey, preset, userId. Those will be used later
 export async function claimJob(compressionId: string) {
     const command = `
     UPDATE compression 
@@ -16,7 +16,6 @@ export async function claimJob(compressionId: string) {
     const result = await pool.query(command, [compressionId])
     return result.rows[0] ?? null
 }
-
 
 // Updates the database saying the jobs is done
 export async function finalize(params: FinalizeParams) {

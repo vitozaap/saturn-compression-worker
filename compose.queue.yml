@@ -1,0 +1,45 @@
+# Queue Redis (BullMQ), deployed by this repo's workflow into ~/saturn-queue on
+# the VPS. Keep that directory: the compose project name comes from it, and the
+# data volume is "saturn-queue_redis" — a different directory would start an
+# empty queue.
+#
+# Needs, next to this file:
+#   .env   REDIS_API_PASSWORD / REDIS_WORKER_PASSWORD (written by the workflow)
+#   tls/   ca.crt, redis.crt, redis.key (one-time, scripts/redis-tls.sh)
+#   redis/ redis.conf, entrypoint.sh (copied by the workflow)
+services:
+    redis:
+        container_name: queue
+        image: redis:8-alpine
+        networks: [saturn-net]
+        restart: always
+        entrypoint: ["/bin/sh", "/usr/local/etc/redis/entrypoint.sh"]
+        environment:
+            REDIS_API_PASSWORD: ${REDIS_API_PASSWORD}
+            REDIS_WORKER_PASSWORD: ${REDIS_WORKER_PASSWORD}
+        # Recreate the container when the config, the entrypoint or the .env
+        # change (the workflow computes the hash); a bind-mounted file changing
+        # alone would not restart it.
+        labels:
+            saturn.config-hash: ${QUEUE_CONFIG_HASH:-manual}
+        # Only the TLS port is published. 6379 (plaintext) stays on saturn-net
+        # for the worker.
+        ports:
+            - "6380:6380"
+        healthcheck:
+            test: ["CMD-SHELL", "redis-cli --no-auth-warning --user worker --pass \"$$REDIS_WORKER_PASSWORD\" ping | grep -q PONG"]
+            interval: 10s
+            timeout: 5s
+            retries: 5
+        volumes:
+            - redis:/data
+            - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+            - ./redis/entrypoint.sh:/usr/local/etc/redis/entrypoint.sh:ro
+            - ./tls:/tls-src:ro
+
+networks:
+    saturn-net:
+        external: true
+
+volumes:
+    redis:

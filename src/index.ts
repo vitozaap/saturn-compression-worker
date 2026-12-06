@@ -68,10 +68,7 @@ async function processJob(job: Job<JobData>): Promise<void> {
     } finally {
         // allSettled: attempt both removals regardless, and never throw out of
         // finally (which would mask the job error).
-        await Promise.allSettled([
-            rm(inputPath, { force: true }),
-            rm(outputPath, { force: true }),
-        ])
+        await Promise.allSettled([rm(inputPath, { force: true }), rm(outputPath, { force: true })])
     }
 }
 

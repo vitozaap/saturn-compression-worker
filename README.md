@@ -22,11 +22,11 @@ flowchart LR
     Q[BullMQ<br/>fila compressions] -->|"{ compressionId }"| C[claim<br/>UPDATE guardado]
     C -->|null = duplicado, skip| X[fim]
     C --> P0[updateProgress 0]
-    P0 --> D[download fonte<br/>MinIO → disco, streaming]
+    P0 --> D[download fonte<br/>R2 → disco, streaming]
     D --> PR[probe da duração]
     PR --> F[ffmpeg<br/>preset HIGH/MID/LOW]
     F -.->|-progress| P[updateProgress n]
-    F --> U[upload resultado<br/>disco → MinIO, multipart]
+    F --> U[upload resultado<br/>disco → R2, multipart]
     U --> Z[finalize<br/>COMPLETED + outputSize]
     Z --> E[BullMQ emite completed]
 ```
@@ -34,8 +34,8 @@ flowchart LR
 Por job:
 
 1. **Claim idempotente** roda `UPDATE ... SET status = 'PROCESSING' WHERE id = $1 AND status IN ('QUEUED','PROCESSING') RETURNING ...`. Se não retorna row, o job é uma entrega duplicada (já `COMPLETED`/`FAILED`) e é ignorado. `PROCESSING` entra no guard pra permitir retry do BullMQ re-entrar no mesmo job.
-2. **Download streaming** fonte vai do MinIO direto pro disco usando `pipeline()`; o vídeo nunca é bufferizado inteiro na RAM (pode ter fontes muito grandes).
-3. **ffmpeg** Usado via binário do `ffmpeg-static` via `child_process.spawn`, com timeout de 30 min + `SIGKILL` (input corrompido não pode segurar o slot pra sempre), prioridade reduzida (`nice`) pra não precarizar performance de API/MinIO na mesma VPS.
+2. **Download streaming** fonte vai do R2 direto pro disco usando `pipeline()`; o vídeo nunca é bufferizado inteiro na RAM (pode ter fontes muito grandes).
+3. **ffmpeg** Usado via binário do `ffmpeg-static` via `child_process.spawn`, com timeout de 30 min + `SIGKILL` (input corrompido não pode segurar o slot pra sempre), prioridade reduzida (`nice`) pra não precarizar performance de API/Redis na mesma VPS.
 4. **Progresso** — a duração da fonte vem de `ffmpeg -i` (o `ffmpeg-static` não traz ffprobe); durante o encode, `-progress pipe:1` dá o tempo já codificado e o worker manda `job.updateProgress(%)`: só quando o inteiro muda, no máximo 1x por segundo, travado em 99 (o 100 é o `COMPLETED`). Sem duração conhecida, segue sem progresso.
 5. **Upload multipart streaming** pelo package `@aws-sdk/lib-storage` sobe o resultado sem bufferizar.
 6. **Finalize** seta status `COMPLETED` + `outputKey`/`outputSize` (`BigInt` — tamanho de vídeo estoura `Number`). Só depois disso o job retorna e o BullMQ emite `completed`, então a API já lê a row no estado final.
@@ -65,16 +65,17 @@ Nomeados por qualidade de saída (libx264 — x265 é caro demais pra 2 vCPU). S
 | Runtime | Node.js 24 + TypeScript strict (CommonJS) |
 | Fila | [BullMQ](https://docs.bullmq.io/) (consumer) + [ioredis](https://github.com/redis/ioredis) |
 | Banco | PostgreSQL via [pg](https://node-postgres.com/) usando puramente SQL. |
-| Object storage | [MinIO](https://min.io/) via AWS SDK v3 (`forcePathStyle`) + [lib-storage](https://www.npmjs.com/package/@aws-sdk/lib-storage) |
+| Object storage | [Cloudflare R2](https://developers.cloudflare.com/r2/) via AWS SDK v3 (API S3) + [lib-storage](https://www.npmjs.com/package/@aws-sdk/lib-storage) |
 | Vídeo | [ffmpeg-static](https://www.npmjs.com/package/ffmpeg-static) binário embutido via `child_process` |
 | Validação | [zod](https://zod.dev/) (env fail-fast no boot) |
+| Lint / format | [Biome](https://biomejs.dev/) |
 | Deploy | Docker multi-stage → [ghcr.io](https://ghcr.io) → VPS ARM via GitHub Actions |
 
-**Um Redis só:** o Redis self-hosted na VPS (`WORKER_QUEUE_URL`) carrega os jobs, o progresso e os eventos que alimentam o SSE da API. Não tem mais pub/sub nem Upstash.
+**Um Redis só, deployado por este repo** (`compose.queue.yml`): carrega os jobs, o progresso e os eventos que alimentam o SSE da API. O worker usa a porta interna `6379` (só na rede Docker); a API, que roda no Railway, usa a porta `6380` com **TLS** (certificado assinado por uma CA própria, gerado por `scripts/redis-tls.sh`). Os dois lados autenticam com usuários ACL (`api` e `worker`) restritos às chaves do BullMQ; o usuário padrão é desligado.
 
 ## Rodando localmente
 
-Pré-requisitos: Node 24+, Postgres, Redis e MinIO acessíveis (o `compose.dev.yml` do [saturn-api](https://github.com/vitozaap/saturn-api) sobe tudo).
+Pré-requisitos: Node 24+, Postgres e Redis acessíveis (o `compose.dev.yml` do [saturn-api](https://github.com/vitozaap/saturn-api) sobe os dois) e o bucket de dev no R2.
 
 ```bash
 # 1. Dependências (baixa o binário do ffmpeg no postinstall)
@@ -89,11 +90,11 @@ npm run dev
 
 | Variável | Descrição |
 |----------|-----------|
-| `WORKER_QUEUE_URL` | Redis do BullMQ: jobs, progresso e eventos (`redis://redis:6379` na VPS) |
+| `WORKER_QUEUE_URL` | Redis do BullMQ: jobs, progresso e eventos (`redis://worker:<senha>@redis:6379` na VPS; `redis://localhost:6379` local) |
 | `DATABASE_URL` | Postgres compartilhado com a API (`sslmode=require` no Neon) |
-| `S3_ENDPOINT` | MinIO (`http://minio:9000` interno na rede Docker) |
-| `MINIO_USER` / `MINIO_PASSWORD` | Credenciais do MinIO |
-| `BUCKET` | Bucket dos vídeos |
+| `S3_ENDPOINT` | R2: `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` (sem o bucket) |
+| `BUCKET` | Bucket dos vídeos no R2 (dev usa um bucket próprio) |
+| `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | Chaves de um token de API do R2 (Object Read & Write no bucket) |
 
 Outros comandos:
 
@@ -101,6 +102,9 @@ Outros comandos:
 npm run build       # tsc → dist/
 npm run start       # node dist/index.js
 npm run typecheck   # tsc --noEmit
+npm run lint        # biome lint
+npm run format      # biome format --write
+npm run check       # formatação + correções seguras de lint
 ```
 
 ## Deploy
@@ -108,9 +112,16 @@ npm run typecheck   # tsc --noEmit
 Push na `main` dispara o pipeline (`.github/workflows/deploy.yml`):
 
 1. Build da imagem (multi-stage, ARM64) e push pro **ghcr.io**.
-2. SSH na VPS → `docker compose pull && up`.
+2. Copia `compose.queue.yml` + `redis/` pra `~/saturn-queue` e sobe o Redis da fila (`.env` vindo do secret `QUEUE_ENV`). Só recria o container quando a config, o entrypoint ou o `.env` mudam.
+3. SSH na VPS → `docker compose pull && up` do worker.
 
-O container entra na rede externa `saturn-net`, compartilhada com API, MinIO e Redis (composes separados, `docker network create saturn-net` uma única vez na VM). O compose limita o worker a `cpus: "1.5"` pra API continuar responsiva durante os processos de compressão.
+Worker e Redis ficam na rede externa `saturn-net` (criada pelo próprio workflow). O worker fala com o Redis pela porta interna; só a porta TLS `6380` fica exposta, pra API no Railway.
+
+**Uma vez só, antes do primeiro deploy:**
+
+1. Gerar o certificado na sua máquina: `scripts/redis-tls.sh <dns-ou-ip-da-vps> -o tls`, copiar `ca.crt`, `redis.crt` e `redis.key` pra `~/saturn-queue/tls/` na VPS e guardar o `ca.key` fora dela.
+2. Liberar a porta `6380/tcp` na security list da Oracle.
+3. Criar o secret `QUEUE_ENV` (modelo em `.env.queue.example`) e colocar a senha do worker no `WORKER_QUEUE_URL` do `WORKER_ENV`.
 
 ## Estrutura
 
@@ -120,13 +131,19 @@ src/
 ├── db/
 │   ├── connections.ts   # pg Pool + conexão ioredis do BullMQ
 │   ├── queries.ts       # claimJob / finalize / markFailed (SQL centralizado)
-│   └── s3.ts            # download/upload streaming (MinIO)
+│   └── s3.ts            # download/upload streaming (R2)
 ├── ffmpeg/
 │   ├── presets.ts       # args por preset (HIGH/MID/LOW)
 │   ├── probe.ts         # duração da fonte (ffmpeg -i)
 │   └── spawn.ts         # spawn + timeout + nice + stderr + -progress
 ├── progress.ts    # job.updateProgress com throttle (0–99)
 └── index.ts       # BullMQ Worker: fluxo do job + graceful shutdown
+redis/
+├── redis.conf     # portas 6379 (interna) e 6380 (TLS), AOF, noeviction
+└── entrypoint.sh  # gera o ACL a partir das senhas do .env e sobe o redis
+scripts/
+└── redis-tls.sh   # gera a CA própria + certificado do servidor
+compose.queue.yml  # Redis da fila (deployado em ~/saturn-queue)
 ```
 
 ## Referências
@@ -134,5 +151,5 @@ src/
 - [BullMQ — workers e concorrência](https://docs.bullmq.io/guide/workers/concurrency)
 - [ffmpeg — guia de encoding H.264 (CRF)](https://trac.ffmpeg.org/wiki/Encode/H.264)
 - [Node.js — stream.pipeline e backpressure](https://nodejs.org/api/stream.html#streampipelinesource-transforms-destination-callback)
-- [MinIO — compatibilidade S3 e path-style](https://min.io/docs/minio/linux/developers/javascript/API.html)
+- [Cloudflare R2 — compatibilidade com a API S3](https://developers.cloudflare.com/r2/api/s3/api/)
 - [pg — tipos numéricos e BigInt](https://node-postgres.com/features/types)
