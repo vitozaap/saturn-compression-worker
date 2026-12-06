@@ -27,6 +27,7 @@ It is a **separate repo** from the control-plane API (`saturn-api`). This worker
 - **Object storage:** `@aws-sdk/client-s3` + `@aws-sdk/lib-storage` (MinIO is S3-compatible; streaming up/download for large files).
 - **ffmpeg:** `ffmpeg-static` binary, spawned via `child_process` (no wrapper lib).
 - **Validation:** `zod` (env). **Errors:** `@sentry/node`.
+- **Lint/format:** Biome (`biome.jsonc`) — 4 spaces, no semicolons, double quotes, 120 cols; only TS/JS/JSON formatted (Markdown/YAML off, JSON at 2 spaces); organize-imports off. ffmpeg argument arrays carry `// biome-ignore format` so each flag stays next to its value — keep that when adding args.
 
 ## Redis
 
@@ -102,6 +103,9 @@ npm run dev        # node --watch + tsx, loads .env
 npm run build      # tsc -> dist/
 npm run start      # node dist/index.js
 npm run typecheck  # tsc --noEmit
+npm run lint       # biome lint
+npm run format     # biome format --write
+npm run check      # biome check --write (format + safe lint fixes)
 ```
 
 ## Environment variables

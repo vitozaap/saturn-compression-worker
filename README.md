@@ -68,6 +68,7 @@ Nomeados por qualidade de saída (libx264 — x265 é caro demais pra 2 vCPU). S
 | Object storage | [MinIO](https://min.io/) via AWS SDK v3 (`forcePathStyle`) + [lib-storage](https://www.npmjs.com/package/@aws-sdk/lib-storage) |
 | Vídeo | [ffmpeg-static](https://www.npmjs.com/package/ffmpeg-static) binário embutido via `child_process` |
 | Validação | [zod](https://zod.dev/) (env fail-fast no boot) |
+| Lint / format | [Biome](https://biomejs.dev/) |
 | Deploy | Docker multi-stage → [ghcr.io](https://ghcr.io) → VPS ARM via GitHub Actions |
 
 **Um Redis só:** o Redis self-hosted na VPS (`WORKER_QUEUE_URL`) carrega os jobs, o progresso e os eventos que alimentam o SSE da API. Não tem mais pub/sub nem Upstash.
@@ -101,6 +102,9 @@ Outros comandos:
 npm run build       # tsc → dist/
 npm run start       # node dist/index.js
 npm run typecheck   # tsc --noEmit
+npm run lint        # biome lint
+npm run format      # biome format --write
+npm run check       # formatação + correções seguras de lint
 ```
 
 ## Deploy
