@@ -71,7 +71,7 @@ Nomeados por qualidade de saída (libx264 — x265 é caro demais pra 2 vCPU). S
 | Lint / format | [Biome](https://biomejs.dev/) |
 | Deploy | Docker multi-stage → [ghcr.io](https://ghcr.io) → VPS ARM via GitHub Actions |
 
-**Um Redis só:** o Redis self-hosted na VPS (`WORKER_QUEUE_URL`) carrega os jobs, o progresso e os eventos que alimentam o SSE da API. Não tem mais pub/sub nem Upstash.
+**Um Redis só, deployado por este repo** (`compose.queue.yml`): carrega os jobs, o progresso e os eventos que alimentam o SSE da API. O worker usa a porta interna `6379` (só na rede Docker); a API, que roda no Railway, usa a porta `6380` com **TLS** (certificado assinado por uma CA própria, gerado por `scripts/redis-tls.sh`). Os dois lados autenticam com usuários ACL (`api` e `worker`) restritos às chaves do BullMQ; o usuário padrão é desligado.
 
 ## Rodando localmente
 
@@ -90,7 +90,7 @@ npm run dev
 
 | Variável | Descrição |
 |----------|-----------|
-| `WORKER_QUEUE_URL` | Redis do BullMQ: jobs, progresso e eventos (`redis://redis:6379` na VPS) |
+| `WORKER_QUEUE_URL` | Redis do BullMQ: jobs, progresso e eventos (`redis://worker:<senha>@redis:6379` na VPS; `redis://localhost:6379` local) |
 | `DATABASE_URL` | Postgres compartilhado com a API (`sslmode=require` no Neon) |
 | `S3_ENDPOINT` | R2: `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` (sem o bucket) |
 | `BUCKET` | Bucket dos vídeos no R2 (dev usa um bucket próprio) |
@@ -112,9 +112,16 @@ npm run check       # formatação + correções seguras de lint
 Push na `main` dispara o pipeline (`.github/workflows/deploy.yml`):
 
 1. Build da imagem (multi-stage, ARM64) e push pro **ghcr.io**.
-2. SSH na VPS → `docker compose pull && up`.
+2. Copia `compose.queue.yml` + `redis/` pra `~/saturn-queue` e sobe o Redis da fila (`.env` vindo do secret `QUEUE_ENV`). Só recria o container quando a config, o entrypoint ou o `.env` mudam.
+3. SSH na VPS → `docker compose pull && up` do worker.
 
-O container entra na rede externa `saturn-net`, compartilhada com API e Redis (composes separados, `docker network create saturn-net` uma única vez na VM). O compose limita o worker a `cpus: "1.5"` pra API continuar responsiva durante os processos de compressão.
+Worker e Redis ficam na rede externa `saturn-net` (criada pelo próprio workflow). O worker fala com o Redis pela porta interna; só a porta TLS `6380` fica exposta, pra API no Railway.
+
+**Uma vez só, antes do primeiro deploy:**
+
+1. Gerar o certificado na sua máquina: `scripts/redis-tls.sh <dns-ou-ip-da-vps> -o tls`, copiar `ca.crt`, `redis.crt` e `redis.key` pra `~/saturn-queue/tls/` na VPS e guardar o `ca.key` fora dela.
+2. Liberar a porta `6380/tcp` na security list da Oracle.
+3. Criar o secret `QUEUE_ENV` (modelo em `.env.queue.example`) e colocar a senha do worker no `WORKER_QUEUE_URL` do `WORKER_ENV`.
 
 ## Estrutura
 
@@ -131,6 +138,12 @@ src/
 │   └── spawn.ts         # spawn + timeout + nice + stderr + -progress
 ├── progress.ts    # job.updateProgress com throttle (0–99)
 └── index.ts       # BullMQ Worker: fluxo do job + graceful shutdown
+redis/
+├── redis.conf     # portas 6379 (interna) e 6380 (TLS), AOF, noeviction
+└── entrypoint.sh  # gera o ACL a partir das senhas do .env e sobe o redis
+scripts/
+└── redis-tls.sh   # gera a CA própria + certificado do servidor
+compose.queue.yml  # Redis da fila (deployado em ~/saturn-queue)
 ```
 
 ## Referências

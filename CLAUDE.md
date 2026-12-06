@@ -6,7 +6,7 @@ Guidance for working in this repository (the **worker** of the Saturn Video Comp
 
 The **compression worker** (data plane) of the Saturn video compressor. It consumes a **BullMQ** queue, downloads the source video from object storage, runs **ffmpeg** to compress it, uploads the result back, and updates the compression row in Postgres.
 
-It is a **separate repo** from the control-plane API (`saturn-api`). This worker runs on the same VPS as the API and the queue Redis; object storage is Cloudflare R2.
+It is a **separate repo** from the control-plane API (`saturn-api`). This worker and the queue Redis run on the VPS (Oracle); the API runs on Railway; object storage is Cloudflare R2.
 
 ## Relationship to the API (`saturn-api`)
 
@@ -31,7 +31,14 @@ It is a **separate repo** from the control-plane API (`saturn-api`). This worker
 
 ## Redis
 
-A single self-hosted Redis on the VPS, **`WORKER_QUEUE_URL`** (the API calls the same instance `REDIS_QUEUE_URL`). It carries the jobs, the progress and the `completed`/`failed` events. There is no Upstash / pub/sub anymore.
+A single self-hosted Redis on the VPS, **owned and deployed by this repo** (`compose.queue.yml`, `redis/`). It carries the jobs, the progress and the `completed`/`failed` events. There is no Upstash / pub/sub anymore.
+
+- **Two listeners** (`redis/redis.conf`): `6379` plaintext, **only on the `saturn-net` Docker network** (not published) — the worker uses it (`WORKER_QUEUE_URL=redis://worker:<pass>@redis:6379`); `6380` **TLS**, published on the host — the API (Railway) uses it (`rediss://api:<pass>@<host>:6380`, the API's `REDIS_QUEUE_URL` + `REDIS_TLS_CA`).
+- **TLS with a private CA** (`scripts/redis-tls.sh`): the server cert is signed by our own CA; the API trusts that CA (`REDIS_TLS_CA`), no Let's Encrypt/port 80/renewal involved. Server cert valid 825 days — regenerate with the same script (it reuses `ca.key`) before it expires. `ca.key` stays **offline**; only `ca.crt`, `redis.crt`, `redis.key` go to `~/saturn-queue/tls/` on the VPS.
+- **ACL** (`redis/entrypoint.sh`, generated at start from `REDIS_API_PASSWORD` / `REDIS_WORKER_PASSWORD`): users `api` and `worker`, keys `~bull:*`, `+@all -@dangerous +info` (BullMQ reads `INFO` on connect). The `default` user is **off** — no unauthenticated access on either port. Verified with BullMQ (producer, `QueueEvents`, worker, progress, retries) over TLS.
+- `maxmemory-policy noeviction` + AOF: an evicted lock/job key corrupts the queue.
+- **Deploy:** the workflow copies the queue files to `~/saturn-queue` (same directory as before — the data volume is `saturn-queue_redis`), writes `.env` from the `QUEUE_ENV` secret (see `.env.queue.example`), and runs `docker compose -f compose.queue.yml up -d --wait` before the worker. A hash of config + entrypoint + `.env` is set as a label, so any change to them recreates the container; otherwise it keeps running untouched.
+- **BullMQ events, as observed on 5.80:** a failed attempt that will be retried emits `delayed` (with backoff), not `failed`; `failed` comes only on the last attempt, followed by `retries-exhausted`.
 
 ## Data model (owned by the API)
 
@@ -111,13 +118,15 @@ npm run check      # biome check --write (format + safe lint fixes)
 ## Environment variables
 
 ```
-WORKER_QUEUE_URL    # VPS Redis: BullMQ (jobs, progress, events)
+WORKER_QUEUE_URL    # VPS Redis: redis://worker:<REDIS_WORKER_PASSWORD>@redis:6379 (internal, no TLS)
 DATABASE_URL        # same Postgres as the API (SSL for Neon: sslmode=require)
 S3_ENDPOINT         # R2: https://<ACCOUNT_ID>.r2.cloudflarestorage.com (no bucket)
 BUCKET              # R2 bucket (dev uses its own bucket)
 S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY  # R2 API token, Object Read & Write on BUCKET
 WORKER_CONCURRENCY  # default 1
 ```
+
+The queue Redis reads `~/saturn-queue/.env` (`QUEUE_ENV` secret): `REDIS_API_PASSWORD`, `REDIS_WORKER_PASSWORD` — see `.env.queue.example`.
 
 ## Git workflow
 
