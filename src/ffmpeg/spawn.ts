@@ -31,6 +31,7 @@ export function runFfmpeg(
     return new Promise<void>((resolve, reject) => {
         const child = spawn(
             bin,
+            // biome-ignore format: keep each ffmpeg flag on the same line as its value
             [
                 "-hide_banner",
                 "-nostdin",          // never block waiting on stdin

@@ -1,5 +1,4 @@
-import z from "zod";
-
+import z from "zod"
 
 const envSchema = z.object({
     // Local Redis on the VPS: BullMQ (jobs, progress, completed/failed events).

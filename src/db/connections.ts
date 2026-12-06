@@ -1,4 +1,4 @@
-import { Pool, type PoolConfig } from "pg"
+import { Pool } from "pg"
 import { env } from "../config/env"
 import Redis from "ioredis"
 export const pool = new Pool({
@@ -13,4 +13,3 @@ export const pool = new Pool({
 export const workerQeueConn = new Redis(env.WORKER_QUEUE_URL, {
     maxRetriesPerRequest: null,
 })
-

@@ -29,11 +29,7 @@ export async function downloadToFile(key: string, destPath: string) {
 // Upload a local file back to the bucket. lib-storage's Upload does a
 // multipart, streaming upload (again no full-file buffering) and handles
 // files larger than the 5 GB single-PUT limit transparently. (The current app limit will be 500/600mb, did that just in case.)
-export async function uploadFile(
-    key: string,
-    srcPath: string,
-    contentType = "video/mp4",
-) {
+export async function uploadFile(key: string, srcPath: string, contentType = "video/mp4") {
     const upload = new Upload({
         client: s3,
         params: {
