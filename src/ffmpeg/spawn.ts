@@ -62,7 +62,7 @@ export function runFfmpeg(
             child.stdout.on("error", () => {})
         }
 
-        // Run below the API/MinIO so a long encode never starves them. Positive
+        // Run below the API/Redis so a long encode never starves them. Positive
         // niceness needs no privilege; ignore EPERM just in case.
         try {
             if (child.pid) os.setPriority(child.pid, 10)
