@@ -6,7 +6,7 @@ Guidance for working in this repository (the **worker** of the Saturn Video Comp
 
 The **compression worker** (data plane) of the Saturn video compressor. It consumes a **BullMQ** queue, downloads the source video from object storage, runs **ffmpeg** to compress it, uploads the result back, and updates the compression row in Postgres.
 
-It is a **separate repo** from the control-plane API (`saturn-api`). This worker runs on the same VPS as the API, MinIO, and the queue Redis.
+It is a **separate repo** from the control-plane API (`saturn-api`). This worker runs on the same VPS as the API and the queue Redis; object storage is Cloudflare R2.
 
 ## Relationship to the API (`saturn-api`)
 
@@ -24,7 +24,7 @@ It is a **separate repo** from the control-plane API (`saturn-api`). This worker
 - **Runtime/language:** Node.js + TypeScript, **CommonJS** (`"type": "commonjs"`). Relative imports are **extensionless** (`"./db"`, not `"./db.js"`).
 - **Queue:** `bullmq` (consume) + `ioredis`.
 - **Database:** **`pg`** (native driver, raw SQL — no Prisma). The DB surface is tiny (3 queries), so a generated client / schema duplication isn't worth it.
-- **Object storage:** `@aws-sdk/client-s3` + `@aws-sdk/lib-storage` (MinIO is S3-compatible; streaming up/download for large files).
+- **Object storage:** Cloudflare R2 through its S3 API — `@aws-sdk/client-s3` + `@aws-sdk/lib-storage` (streaming up/download for large files). Client in `src/db/s3.ts`: `region: "auto"`, path-style, checksums only `WHEN_REQUIRED` (R2's checksum support differs from S3's).
 - **ffmpeg:** `ffmpeg-static` binary, spawned via `child_process` (no wrapper lib).
 - **Validation:** `zod` (env). **Errors:** `@sentry/node`.
 - **Lint/format:** Biome (`biome.jsonc`) — 4 spaces, no semicolons, double quotes, 120 cols; only TS/JS/JSON formatted (Markdown/YAML off, JSON at 2 spaces); organize-imports off. ffmpeg argument arrays carry `// biome-ignore format` so each flag stays next to its value — keep that when adding args.
@@ -68,7 +68,7 @@ Three presets, chosen at request time on the API and stored on the row (`preset`
 1. BullMQ `Worker` receives `{ compressionId }` from the `compressions` queue.
 2. `claimJob(id)` → guarded `QUEUED/PROCESSING → PROCESSING`, returns `{ sourceKey, preset, userId }` or `null` (skip duplicate).
 3. `job.updateProgress(0)` → SSE shows `PROCESSING`.
-4. Download `sourceKey` from MinIO to a temp file.
+4. Download `sourceKey` from R2 to a temp file.
 5. Probe the source duration (`src/ffmpeg/probe.ts`).
 6. Pick ffmpeg args by `preset`; run `ffmpeg` (with CPU limit, timeout/kill). ffmpeg's `-progress pipe:1` gives the encoded time → `job.updateProgress(encoded / duration)`.
 7. Upload the output to `compressed/{userId}/{compressionId}` (streaming); read its size.
@@ -82,11 +82,11 @@ On any error: on the **last** BullMQ attempt, `markFailed(id, message)`; rethrow
 - **Duration:** `ffmpeg-static` has no ffprobe, so `probe.ts` runs `ffmpeg -i <input>` (header only, exits with an expected error) and parses `Duration:`. Unknown duration (`N/A`, probe failure) → no live progress, the client just sees `PROCESSING` until the end.
 - **Encode:** `runFfmpeg(..., onProgress)` adds `-nostats -progress pipe:1` and reads `out_time_us` from stdout. Without `onProgress`, stdout stays ignored (a pipe nobody reads would stall ffmpeg).
 - **Reporter** (`src/progress.ts`): integer percent, sent only when it changes and at most once per second, **capped at 99** (100 is the `COMPLETED` status, after upload + finalize). Fire-and-forget: a Redis error is logged and never fails the job.
-- Progress covers the encode only; download/upload are fast (MinIO is on the same VPS) and sit at 0 / 99.
+- Progress covers the encode only; during download it sits at 0 and during upload at 99. With R2 both now go over the internet, so large files spend noticeable time there — a candidate for per-phase progress.
 
 ## Runtime sizing (VPS)
 
-The VPS has **2 vCPU / 12 GB**. Run **1 worker, concurrency 1** — concurrent ffmpeg on 2 cores just contend. Cap the worker's CPU (`cpus: "1.5"` in compose + `nice`, and/or ffmpeg `-threads`) so the API and MinIO stay responsive. Clean temp files always; watch `/tmp` disk for large sources.
+The VPS has **2 vCPU / 12 GB**. Run **1 worker, concurrency 1** — concurrent ffmpeg on 2 cores just contend. Cap the worker's CPU (`cpus: "1.5"` in compose + `nice`, and/or ffmpeg `-threads`) so the API and Redis stay responsive. Clean temp files always; watch `/tmp` disk for large sources.
 
 ## Project structure
 
@@ -113,7 +113,9 @@ npm run check      # biome check --write (format + safe lint fixes)
 ```
 WORKER_QUEUE_URL    # VPS Redis: BullMQ (jobs, progress, events)
 DATABASE_URL        # same Postgres as the API (SSL for Neon: sslmode=require)
-S3_ENDPOINT, MINIO_USER, MINIO_PASSWORD, BUCKET
+S3_ENDPOINT         # R2: https://<ACCOUNT_ID>.r2.cloudflarestorage.com (no bucket)
+BUCKET              # R2 bucket (dev uses its own bucket)
+S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY  # R2 API token, Object Read & Write on BUCKET
 WORKER_CONCURRENCY  # default 1
 ```
 
