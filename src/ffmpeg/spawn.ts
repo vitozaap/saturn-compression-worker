@@ -42,7 +42,8 @@ export function runFfmpeg(
                 "-y",                 // overwrite output (a retry may have left one)
                 "-i", input,
                 ...args,
-                // Cap x264 threads to the container's cpu quota (compose cpus: "2").
+                // Cap x264 threads to the container's cpu quota (compose cpus: "2",
+                // per replica: 2 workers x 2 CPUs on the 4-vCPU VPS).
                 // Without this ffmpeg spawns threads for every host core and
                 // concurrent jobs thrash; a lone job still gets both cores.
                 "-threads", "2",
