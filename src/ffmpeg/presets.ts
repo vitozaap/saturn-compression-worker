@@ -1,11 +1,11 @@
 export type Preset = "HIGH" | "MID" | "LOW"
 
 // ffmpeg arg fragments per preset. The ffmpeg module wraps these as
-// [ "-i", input, ...args, output ]. libx264 (x265 too costly on 2-vCPU VPS).
+// [ "-i", input, ...args, output ]. libx264 (x265 too costly at 2 CPUs per worker).
 // -pix_fmt yuv420p + -movflags +faststart => broad playback + web streaming.
 type PresetConfig = {
     crf: number
-    x264Preset: "slow" | "medium" | "veryfast"
+    x264Preset: "slow" | "faster" | "veryfast"
     audioBitrate: string
     // undefined = keep source resolution. Otherwise cap HEIGHT, keep aspect,
     // and never upscale: 'min(cap,ih)'. -2 keeps width divisible by 2 (x264 req).
@@ -14,7 +14,8 @@ type PresetConfig = {
 
 const CONFIG: Record<Preset, PresetConfig> = {
     HIGH: { crf: 22, x264Preset: "slow", audioBitrate: "160k" },
-    MID: { crf: 26, x264Preset: "medium", audioBitrate: "128k", maxHeight: 1080 },
+    // "faster" over "medium": ~2x encode speed for a ~5-10% bigger file.
+    MID: { crf: 26, x264Preset: "faster", audioBitrate: "128k", maxHeight: 1080 },
     LOW: { crf: 30, x264Preset: "veryfast", audioBitrate: "96k", maxHeight: 720 },
 }
 
