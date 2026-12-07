@@ -1,11 +1,17 @@
 services:
   worker:
-    container_name: worker
+    # No container_name: a fixed name would block the replicas below. Compose
+    # names them saturn-worker-worker-1 / -2.
     image: ghcr.io/vitozaap/saturn-compression-worker:latest
     restart: always
     env_file: .env
     networks: [saturn-net]
+    # 4-vCPU VPS: 2 workers x 2 CPUs, one encode each (WORKER_CONCURRENCY=1).
+    # cpus applies per container; ffmpeg's -threads 2 (src/ffmpeg/spawn.ts)
+    # matches it.
     cpus: "2"
+    deploy:
+      replicas: 2
 
 networks:
   saturn-net:
