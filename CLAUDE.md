@@ -62,12 +62,12 @@ Conventions when writing raw SQL against it:
 
 ## Compression presets
 
-Three presets, chosen at request time on the API and stored on the row (`preset`). Named by **output quality** (libx264, not x265 — x265 is too CPU-costly on a 2-vCPU VPS):
+Three presets, chosen at request time on the API and stored on the row (`preset`). Named by **output quality** (libx264, not x265 — x265 is too CPU-costly at 2 CPUs per worker):
 
 | Preset | CRF | Scale | x264 preset | Audio |
 |--------|-----|-------|-------------|-------|
 | `HIGH` (best quality) | 22 | keep | `slow` | 160k |
-| `MID` (default) | 26 | ≤1080p | `medium` | 128k |
+| `MID` (default) | 26 | ≤1080p | `faster` | 128k |
 | `LOW` (smallest file) | 30 | ≤720p | `veryfast` | 96k |
 
 ## Job flow (per job)
@@ -93,7 +93,9 @@ On any error: on the **last** BullMQ attempt, `markFailed(id, message)`; rethrow
 
 ## Runtime sizing (VPS)
 
-The VPS has **2 vCPU / 12 GB**. Run **1 worker, concurrency 1** — concurrent ffmpeg on 2 cores just contend. Cap the worker's CPU (`cpus: "1.5"` in compose + `nice`, and/or ffmpeg `-threads`) so the API and Redis stay responsive. Clean temp files always; watch `/tmp` disk for large sources.
+The VPS has **4 vCPU / 18 GB**. Run **2 worker replicas** (`deploy.replicas: 2` in `compose.prod.yml`), **concurrency 1 each**, each capped at **`cpus: "2"`** with ffmpeg `-threads 2` (`src/ffmpeg/spawn.ts`) and `nice 10` so Redis stays responsive. Do not raise `WORKER_CONCURRENCY`: two encodes on the same 2 CPUs just contend. Two containers rather than one with concurrency 2, so a crash/OOM only takes down one encode. Clean temp files always; `/tmp` disk now has to fit **two** sources + outputs at once.
+
+Docker's default `stop_grace_period` is 10s, so a deploy SIGKILLs in-flight encodes (now up to two) before `worker.close()` finishes; they recover through BullMQ's stalled-job handling.
 
 ## Project structure
 
