@@ -1,4 +1,4 @@
-import { Worker } from "bullmq"
+import type { Job } from "bullmq"
 
 import { COMPRESSIONS_QUEUE } from "./config/constants"
 import { env } from "./config/env"
@@ -6,26 +6,27 @@ import type { CompressionJobData } from "./config/types"
 import { pool, workerQeueConn } from "./db/connections"
 import { compressProcessor } from "./jobs/compress/processor"
 import { runJob } from "./jobs/run-job"
+import { createScheduler } from "./scheduler"
 
-const worker = new Worker<CompressionJobData>(
-    COMPRESSIONS_QUEUE,
-    (job) => runJob(job, job.data.compressionId, compressProcessor),
-    {
-        connection: workerQeueConn,
-        concurrency: env.WORKER_CONCURRENCY,
-    },
+// Every queue this replica consumes; the scheduler runs one job at a time
+// across all of them (env.WORKER_CONCURRENCY slots).
+const scheduler = createScheduler(
+    [
+        {
+            queue: COMPRESSIONS_QUEUE,
+            handle: (job: Job<CompressionJobData>) => runJob(job, job.data.compressionId, compressProcessor),
+        },
+    ],
+    { connection: workerQeueConn, slots: env.WORKER_CONCURRENCY },
 )
 
-worker.on("failed", (job, err) => {
-    console.error(`job ${job?.id} failed: ${err.message}`)
+scheduler.start().catch((err) => {
+    console.error("failed to start the scheduler:", err)
+    process.exit(1)
 })
 
-worker.on("completed", (job) => {
-    console.log(`job ${job.id} completed`)
-})
-
-// Graceful shutdown: on deploy, Docker sends SIGTERM. worker.close() stops
-// pulling new jobs and waits for the in-flight one to finish, so we never kill
+// Graceful shutdown: on deploy, Docker sends SIGTERM. scheduler.stop() stops
+// fetching new jobs and waits for the in-flight one to finish, so we never kill
 // an encode mid-flight (which would leave the row PROCESSING until BullMQ's lock
 // expires). Then drain the pg pool and the redis connection (BullMQ does not
 // close connections we passed in). The guard makes a second signal a no-op.
@@ -35,7 +36,7 @@ async function shutdown(signal: string): Promise<void> {
     shuttingDown = true
     console.log(`${signal} received, shutting down`)
     try {
-        await worker.close()
+        await scheduler.stop()
         await pool.end()
         await workerQeueConn.quit().catch(() => {})
     } catch (err) {

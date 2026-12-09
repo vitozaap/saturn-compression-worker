@@ -6,7 +6,8 @@ services:
     restart: always
     env_file: .env
     networks: [saturn-net]
-    # 4-vCPU VPS: 2 workers x 2 CPUs, one encode each (WORKER_CONCURRENCY=1).
+    # 4-vCPU VPS: 2 workers x 2 CPUs, one encode each (WORKER_CONCURRENCY=1),
+    # from whichever queue has a job (src/scheduler.ts).
     # cpus applies per container; ffmpeg's -threads 2 (src/ffmpeg/spawn.ts)
     # matches it.
     cpus: "2"
