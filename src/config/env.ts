@@ -12,6 +12,9 @@ const envSchema = z.object({
     BUCKET: z.string().nonempty(),
     // How many jobs this worker runs at once. Keep <= the compose cpus limit.
     WORKER_CONCURRENCY: z.coerce.number().int().positive().default(1),
+    // ffmpeg binary. Default: the one on PATH — the image copies the static
+    // build to /usr/local/bin (Dockerfile); locally, `brew install ffmpeg`.
+    FFMPEG_PATH: z.string().nonempty().default("ffmpeg"),
 })
 
 export const env = envSchema.parse(process.env)

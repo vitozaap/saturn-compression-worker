@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process"
 import os from "node:os"
 import { createInterface } from "node:readline"
-import ffmpegPath from "ffmpeg-static"
+import { env } from "../config/env"
 
 // Hard ceiling per encode. A stuck ffmpeg (corrupt input, weird codec) would
 // otherwise hold the single worker slot forever.
@@ -21,12 +21,8 @@ export function runFfmpeg(
     output: string,
     onProgress?: (encodedSeconds: number) => void,
 ): Promise<void> {
-    if (!ffmpegPath) {
-        return Promise.reject(new Error("ffmpeg-static: no binary for this platform"))
-    }
-    // Local const so the narrowing to `string` survives into the closure below
-    // (an imported binding is treated as reassignable, so it wouldn't).
-    const bin = ffmpegPath
+    // A missing binary surfaces as a spawn ENOENT through the 'error' handler.
+    const bin = env.FFMPEG_PATH
 
     return new Promise<void>((resolve, reject) => {
         const child = spawn(

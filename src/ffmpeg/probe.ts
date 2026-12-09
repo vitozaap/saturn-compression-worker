@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import ffmpegPath from "ffmpeg-static"
+import { env } from "../config/env"
 
 // The probe only reads the container header, so it is quick even for big files.
 const PROBE_TIMEOUT_MS = 30_000
@@ -8,13 +8,12 @@ const PROBE_STDERR_CAP = 64 * 1024
 // Source duration in seconds, or null when unknown (no duration in the header,
 // probe failure). Needed to turn ffmpeg's encoded time into a percentage.
 //
-// ffmpeg-static ships no ffprobe. `ffmpeg -i <input>` with no output prints the
-// input header (including "Duration: HH:MM:SS.xx") to stderr and exits with an
-// error ("At least one output file must be specified") — the exit code is
-// expected and ignored.
+// `ffmpeg -i <input>` with no output prints the input header (including
+// "Duration: HH:MM:SS.xx") to stderr and exits with an error ("At least one
+// output file must be specified") — the exit code is expected and ignored.
+// (ffprobe ships in the image now; the converter's probe will move to it.)
 export function probeDurationSeconds(input: string): Promise<number | null> {
-    if (!ffmpegPath) return Promise.resolve(null)
-    const bin = ffmpegPath
+    const bin = env.FFMPEG_PATH
 
     return new Promise((resolve) => {
         const child = spawn(bin, ["-hide_banner", "-nostdin", "-i", input], {

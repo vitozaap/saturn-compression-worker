@@ -25,7 +25,7 @@ It is a **separate repo** from the control-plane API (`saturn-api`). This worker
 - **Queue:** `bullmq` (consume) + `ioredis`.
 - **Database:** **`pg`** (native driver, raw SQL — no Prisma). The DB surface is tiny (3 queries), so a generated client / schema duplication isn't worth it.
 - **Object storage:** Cloudflare R2 through its S3 API — `@aws-sdk/client-s3` + `@aws-sdk/lib-storage` (streaming up/download for large files). Client in `src/db/s3.ts`: `region: "auto"`, path-style, checksums only `WHEN_REQUIRED` (R2's checksum support differs from S3's).
-- **ffmpeg:** `ffmpeg-static` binary, spawned via `child_process` (no wrapper lib).
+- **ffmpeg:** **9.1**, static `ffmpeg` + `ffprobe` copied into the image from `mwader/static-ffmpeg` (pinned by digest in the `Dockerfile`; fully static, libc included, so they run on alpine). Spawned via `child_process` (no wrapper lib), binary from `FFMPEG_PATH` (default: `ffmpeg` on `PATH`). 7.1+ is required to read HEIC (HEIF tile grids). Locally, `brew install ffmpeg` — but brew's build has **no `libwebp`**, so WEBP output only works in the image (`docker compose -f compose.dev.yml`).
 - **Validation:** `zod` (env). **Errors:** `@sentry/node`.
 - **Lint/format:** Biome (`biome.jsonc`) — 4 spaces, no semicolons, double quotes, 120 cols; only TS/JS/JSON formatted (Markdown/YAML off, JSON at 2 spaces); organize-imports off. ffmpeg argument arrays carry `// biome-ignore format` so each flag stays next to its value — keep that when adding args.
 
@@ -86,7 +86,7 @@ On any error: on the **last** BullMQ attempt, `markFailed(id, message)`; rethrow
 
 ### Progress
 
-- **Duration:** `ffmpeg-static` has no ffprobe, so `probe.ts` runs `ffmpeg -i <input>` (header only, exits with an expected error) and parses `Duration:`. Unknown duration (`N/A`, probe failure) → no live progress, the client just sees `PROCESSING` until the end.
+- **Duration:** `probe.ts` runs `ffmpeg -i <input>` (header only, exits with an expected error) and parses `Duration:`. Unknown duration (`N/A`, probe failure) → no live progress, the client just sees `PROCESSING` until the end.
 - **Encode:** `runFfmpeg(..., onProgress)` adds `-nostats -progress pipe:1` and reads `out_time_us` from stdout. Without `onProgress`, stdout stays ignored (a pipe nobody reads would stall ffmpeg).
 - **Reporter** (`src/progress.ts`): integer percent, sent only when it changes and at most once per second, **capped at 99** (100 is the `COMPLETED` status, after upload + finalize). Fire-and-forget: a Redis error is logged and never fails the job.
 - Progress covers the encode only; during download it sits at 0 and during upload at 99. With R2 both now go over the internet, so large files spend noticeable time there — a candidate for per-phase progress.

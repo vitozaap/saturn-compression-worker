@@ -35,8 +35,8 @@ Por job:
 
 1. **Claim idempotente** roda `UPDATE ... SET status = 'PROCESSING' WHERE id = $1 AND status IN ('QUEUED','PROCESSING') RETURNING ...`. Se não retorna row, o job é uma entrega duplicada (já `COMPLETED`/`FAILED`) e é ignorado. `PROCESSING` entra no guard pra permitir retry do BullMQ re-entrar no mesmo job.
 2. **Download streaming** fonte vai do R2 direto pro disco usando `pipeline()`; o vídeo nunca é bufferizado inteiro na RAM (pode ter fontes muito grandes).
-3. **ffmpeg** Usado via binário do `ffmpeg-static` via `child_process.spawn`, com timeout de 30 min + `SIGKILL` (input corrompido não pode segurar o slot pra sempre), prioridade reduzida (`nice`) pra não precarizar performance de API/Redis na mesma VPS.
-4. **Progresso** — a duração da fonte vem de `ffmpeg -i` (o `ffmpeg-static` não traz ffprobe); durante o encode, `-progress pipe:1` dá o tempo já codificado e o worker manda `job.updateProgress(%)`: só quando o inteiro muda, no máximo 1x por segundo, travado em 99 (o 100 é o `COMPLETED`). Sem duração conhecida, segue sem progresso.
+3. **ffmpeg** 9.1 estático (copiado da imagem `mwader/static-ffmpeg` no `Dockerfile`), chamado via `child_process.spawn`, com timeout de 30 min + `SIGKILL` (input corrompido não pode segurar o slot pra sempre), prioridade reduzida (`nice`) pra não precarizar performance de API/Redis na mesma VPS.
+4. **Progresso** — a duração da fonte vem de `ffmpeg -i`; durante o encode, `-progress pipe:1` dá o tempo já codificado e o worker manda `job.updateProgress(%)`: só quando o inteiro muda, no máximo 1x por segundo, travado em 99 (o 100 é o `COMPLETED`). Sem duração conhecida, segue sem progresso.
 5. **Upload multipart streaming** pelo package `@aws-sdk/lib-storage` sobe o resultado sem bufferizar.
 6. **Finalize** seta status `COMPLETED` + `outputKey`/`outputSize` (`BigInt` — tamanho de vídeo estoura `Number`). Só depois disso o job retorna e o BullMQ emite `completed`, então a API já lê a row no estado final.
 7. **Falha** seta status `FAILED` caso seja na **última tentativa** do BullMQ (3 attempts, backoff exponencial) e o erro é relançado pro BullMQ gerenciar o retry.
@@ -66,7 +66,7 @@ Nomeados por qualidade de saída (libx264 — x265 é caro demais pra 2 vCPU). S
 | Fila | [BullMQ](https://docs.bullmq.io/) (consumer) + [ioredis](https://github.com/redis/ioredis) |
 | Banco | PostgreSQL via [pg](https://node-postgres.com/) usando puramente SQL. |
 | Object storage | [Cloudflare R2](https://developers.cloudflare.com/r2/) via AWS SDK v3 (API S3) + [lib-storage](https://www.npmjs.com/package/@aws-sdk/lib-storage) |
-| Vídeo | [ffmpeg-static](https://www.npmjs.com/package/ffmpeg-static) binário embutido via `child_process` |
+| Vídeo | ffmpeg 9.1 estático ([static-ffmpeg](https://github.com/wader/static-ffmpeg), fixado por digest) via `child_process` |
 | Validação | [zod](https://zod.dev/) (env fail-fast no boot) |
 | Lint / format | [Biome](https://biomejs.dev/) |
 | Deploy | Docker multi-stage → [ghcr.io](https://ghcr.io) → VPS ARM via GitHub Actions |
@@ -75,7 +75,7 @@ Nomeados por qualidade de saída (libx264 — x265 é caro demais pra 2 vCPU). S
 
 ## Rodando localmente
 
-Pré-requisitos: Node 24+, Postgres e Redis acessíveis (o `compose.dev.yml` do [saturn-api](https://github.com/vitozaap/saturn-api) sobe os dois) e o bucket de dev no R2.
+Pré-requisitos: Node 24+, ffmpeg 7.1+ no `PATH` (`brew install ffmpeg`; ou aponte `FFMPEG_PATH`), Postgres e Redis acessíveis (o `compose.dev.yml` do [saturn-api](https://github.com/vitozaap/saturn-api) sobe os dois) e o bucket de dev no R2.
 
 ```bash
 # 1. Dependências (baixa o binário do ffmpeg no postinstall)
