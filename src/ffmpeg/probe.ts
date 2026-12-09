@@ -3,45 +3,74 @@ import { env } from "../config/env"
 
 // The probe only reads the container header, so it is quick even for big files.
 const PROBE_TIMEOUT_MS = 30_000
-const PROBE_STDERR_CAP = 64 * 1024
+// The JSON is tiny (a HEIC tile grid lists ~50 streams); anything bigger is junk.
+const PROBE_STDOUT_CAP = 1024 * 1024
 
-// Source duration in seconds, or null when unknown (no duration in the header,
-// probe failure). Needed to turn ffmpeg's encoded time into a percentage.
-//
-// `ffmpeg -i <input>` with no output prints the input header (including
-// "Duration: HH:MM:SS.xx") to stderr and exits with an error ("At least one
-// output file must be specified") — the exit code is expected and ignored.
-// (ffprobe ships in the image now; the converter's probe will move to it.)
-export function probeDurationSeconds(input: string): Promise<number | null> {
-    const bin = env.FFMPEG_PATH
+export type MediaInfo = {
+    // null when the container has no duration (still images, "N/A" streams).
+    durationSeconds: number | null
+    hasVideo: boolean
+    hasAudio: boolean
+}
 
+type FfprobeOutput = {
+    format?: { duration?: string }
+    streams?: { codec_type?: string }[]
+}
+
+// What ffprobe sees in the file, or null when it can't read it at all (not a
+// media file, truncated, probe timeout) — the converter turns that into an
+// "invalid file" error.
+export function probeMedia(input: string): Promise<MediaInfo | null> {
     return new Promise((resolve) => {
-        const child = spawn(bin, ["-hide_banner", "-nostdin", "-i", input], {
-            stdio: ["ignore", "ignore", "pipe"],
-        })
+        const child = spawn(
+            env.FFPROBE_PATH,
+            // biome-ignore format: keep each ffprobe flag on the same line as its value
+            [
+                "-v", "error",
+                "-print_format", "json",
+                "-show_entries", "format=duration:stream=codec_type",
+                input,
+            ],
+            { stdio: ["ignore", "pipe", "ignore"] },
+        )
 
-        let stderr = ""
-        child.stderr.on("data", (chunk: Buffer) => {
-            if (stderr.length < PROBE_STDERR_CAP) stderr += chunk.toString()
+        let stdout = ""
+        child.stdout.on("data", (chunk: Buffer) => {
+            if (stdout.length < PROBE_STDOUT_CAP) stdout += chunk.toString()
         })
-        child.stderr.on("error", () => {})
+        child.stdout.on("error", () => {})
 
         const timer = setTimeout(() => child.kill("SIGKILL"), PROBE_TIMEOUT_MS)
         child.on("error", () => {
             clearTimeout(timer)
             resolve(null)
         })
-        child.on("close", () => {
+        child.on("close", (code) => {
             clearTimeout(timer)
-            resolve(parseDuration(stderr))
+            resolve(code === 0 ? parseProbe(stdout) : null)
         })
     })
 }
 
-// "Duration: 00:01:23.45" -> 83.45. "Duration: N/A" (some streams/webm) -> null.
-export function parseDuration(text: string): number | null {
-    const match = /Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/.exec(text)
-    if (!match) return null
-    const seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3])
-    return seconds > 0 ? seconds : null
+export function parseProbe(json: string): MediaInfo | null {
+    let out: FfprobeOutput
+    try {
+        out = JSON.parse(json)
+    } catch {
+        return null
+    }
+    const types = new Set((out.streams ?? []).map((s) => s.codec_type))
+    const duration = Number(out.format?.duration)
+    return {
+        durationSeconds: Number.isFinite(duration) && duration > 0 ? duration : null,
+        hasVideo: types.has("video"),
+        hasAudio: types.has("audio"),
+    }
+}
+
+// Source duration in seconds, or null when unknown (no duration in the header,
+// probe failure). Needed to turn ffmpeg's encoded time into a percentage.
+export async function probeDurationSeconds(input: string): Promise<number | null> {
+    return (await probeMedia(input))?.durationSeconds ?? null
 }

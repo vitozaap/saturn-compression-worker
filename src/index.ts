@@ -1,10 +1,11 @@
 import type { Job } from "bullmq"
 
-import { COMPRESSIONS_QUEUE } from "./config/constants"
+import { COMPRESSIONS_QUEUE, CONVERSIONS_QUEUE } from "./config/constants"
 import { env } from "./config/env"
-import type { CompressionJobData } from "./config/types"
+import type { CompressionJobData, ConversionJobData } from "./config/types"
 import { pool, workerQeueConn } from "./db/connections"
 import { compressProcessor } from "./jobs/compress/processor"
+import { convertProcessor } from "./jobs/convert/processor"
 import { runJob } from "./jobs/run-job"
 import { createScheduler } from "./scheduler"
 
@@ -15,6 +16,10 @@ const scheduler = createScheduler(
         {
             queue: COMPRESSIONS_QUEUE,
             handle: (job: Job<CompressionJobData>) => runJob(job, job.data.compressionId, compressProcessor),
+        },
+        {
+            queue: CONVERSIONS_QUEUE,
+            handle: (job: Job<ConversionJobData>) => runJob(job, job.data.conversionId, convertProcessor),
         },
     ],
     { connection: workerQeueConn, slots: env.WORKER_CONCURRENCY },

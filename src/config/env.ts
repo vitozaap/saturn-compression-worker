@@ -13,9 +13,10 @@ const envSchema = z.object({
     // Slots: jobs this replica runs at once, across ALL queues (src/scheduler.ts).
     // Keep 1: two encodes on the container's 2 CPUs just contend.
     WORKER_CONCURRENCY: z.coerce.number().int().positive().default(1),
-    // ffmpeg binary. Default: the one on PATH — the image copies the static
+    // ffmpeg/ffprobe binaries. Default: the one on PATH — the image copies the static
     // build to /usr/local/bin (Dockerfile); locally, `brew install ffmpeg`.
     FFMPEG_PATH: z.string().nonempty().default("ffmpeg"),
+    FFPROBE_PATH: z.string().nonempty().default("ffprobe"),
 })
 
 export const env = envSchema.parse(process.env)

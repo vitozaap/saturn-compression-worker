@@ -1,4 +1,4 @@
-import type { ClaimedCompression, FinalizeParams, MarkFailedParams } from "../config/types"
+import type { ClaimedCompression, ClaimedConversion, FinalizeParams, MarkFailedParams } from "../config/types"
 import { pool } from "./connections"
 
 // Tables that hold a queued job. They share the columns the worker writes
@@ -20,6 +20,22 @@ export async function claimCompression(id: string): Promise<ClaimedCompression |
               "userId"
     `
     const result = await pool.query<ClaimedCompression>(command, [id])
+    return result.rows[0] ?? null
+}
+
+// Same guarded claim for a conversion; returns what the converter needs.
+export async function claimConversion(id: string): Promise<ClaimedConversion | null> {
+    const command = `
+    UPDATE conversion
+    SET   status      = 'PROCESSING'
+    WHERE id          = $1
+    AND   status      IN ('QUEUED', 'PROCESSING')
+    RETURNING "sourceKey",
+              "userId",
+              "sourceFormat",
+              "targetFormat"
+    `
+    const result = await pool.query<ClaimedConversion>(command, [id])
     return result.rows[0] ?? null
 }
 
