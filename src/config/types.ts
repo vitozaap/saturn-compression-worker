@@ -1,24 +1,28 @@
 import type { Preset } from "../ffmpeg/presets"
 
-// BullMQ job payload (contract with the API).
-export type JobData = {
+// BullMQ job payload of the "compressions" queue (contract with the API).
+export type CompressionJobData = {
     compressionId: string
 }
 
-// Row returned by claimJob (columns SELECTed in the guarded UPDATE).
-export type ClaimedJob = {
+// Columns every claimed row hands to the job runner (src/jobs/run-job.ts).
+export type ClaimedRow = {
     sourceKey: string
-    preset: Preset
     userId: string
 }
 
+// Row returned by claimCompression (columns SELECTed in the guarded UPDATE).
+export type ClaimedCompression = ClaimedRow & {
+    preset: Preset
+}
+
 export type FinalizeParams = {
-    compressionId: string
+    id: string
     outputKey: string
     outputSize: bigint
 }
 
 export type MarkFailedParams = {
-    compressionId: string
+    id: string
     message: string
 }
