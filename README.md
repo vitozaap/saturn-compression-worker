@@ -1,6 +1,6 @@
 # Saturn Compression Worker
 
-> **Squish Video Compressor** Worker que consome a fila de jobs, comprime vídeos com ffmpeg e devolve o resultado pro object storage, reportando o progresso em tempo real.
+> **Squish** Worker que consome as filas de jobs, comprime vídeos e converte arquivos (vídeo, áudio e imagem, HEIC incluso) com ffmpeg e devolve o resultado pro object storage, reportando o progresso em tempo real.
 
 [![Deploy](https://github.com/vitozaap/saturn-compression-worker/actions/workflows/deploy.yml/badge.svg)](https://github.com/vitozaap/saturn-compression-worker/actions/workflows/deploy.yml)
 [![Último commit](https://img.shields.io/github/last-commit/vitozaap/saturn-compression-worker)](https://github.com/vitozaap/saturn-compression-worker/commits)
@@ -11,8 +11,8 @@ Usado em conjunto com [saturn-api](https://github.com/vitozaap/saturn-api). Os d
 
 | Contrato | Valor |
 |----------|-------|
-| Fila BullMQ | `"compressions"`, payload `{ compressionId }` |
-| Banco | tabela `Compression` (a API é dona do schema e das migrations; o worker só lê/atualiza) |
+| Filas BullMQ | `"compressions"`, payload `{ compressionId }`; `"conversions"`, payload `{ conversionId }` |
+| Banco | tabelas `compression` e `conversion` (a API é dona do schema e das migrations; o worker só lê/atualiza) |
 | Eventos da fila | `job.updateProgress(n)` (0–100) logo após o claim e durante o encode; `completed`/`failed` emitidos pelo BullMQ. A API escuta via `QueueEvents` e repassa pelo SSE |
 
 ## Como funciona
@@ -36,7 +36,7 @@ Por job:
 1. **Claim idempotente** roda `UPDATE ... SET status = 'PROCESSING' WHERE id = $1 AND status IN ('QUEUED','PROCESSING') RETURNING ...`. Se não retorna row, o job é uma entrega duplicada (já `COMPLETED`/`FAILED`) e é ignorado. `PROCESSING` entra no guard pra permitir retry do BullMQ re-entrar no mesmo job.
 2. **Download streaming** fonte vai do R2 direto pro disco usando `pipeline()`; o vídeo nunca é bufferizado inteiro na RAM (pode ter fontes muito grandes).
 3. **ffmpeg** 9.1 estático (copiado da imagem `mwader/static-ffmpeg` no `Dockerfile`), chamado via `child_process.spawn`, com timeout de 30 min + `SIGKILL` (input corrompido não pode segurar o slot pra sempre), prioridade reduzida (`nice`) pra não precarizar performance de API/Redis na mesma VPS.
-4. **Progresso** — a duração da fonte vem de `ffmpeg -i`; durante o encode, `-progress pipe:1` dá o tempo já codificado e o worker manda `job.updateProgress(%)`: só quando o inteiro muda, no máximo 1x por segundo, travado em 99 (o 100 é o `COMPLETED`). Sem duração conhecida, segue sem progresso.
+4. **Progresso** — a duração da fonte vem do `ffprobe`; durante o encode, `-progress pipe:1` dá o tempo já codificado e o worker manda `job.updateProgress(%)`: só quando o inteiro muda, no máximo 1x por segundo, travado em 99 (o 100 é o `COMPLETED`). Sem duração conhecida, segue sem progresso.
 5. **Upload multipart streaming** pelo package `@aws-sdk/lib-storage` sobe o resultado sem bufferizar.
 6. **Finalize** seta status `COMPLETED` + `outputKey`/`outputSize` (`BigInt` — tamanho de vídeo estoura `Number`). Só depois disso o job retorna e o BullMQ emite `completed`, então a API já lê a row no estado final.
 7. **Falha** seta status `FAILED` caso seja na **última tentativa** do BullMQ (3 attempts, backoff exponencial) e o erro é relançado pro BullMQ gerenciar o retry.
@@ -130,16 +130,18 @@ src/
 ├── config/        # env (zod), constantes da fila, types compartilhados
 ├── db/
 │   ├── connections.ts   # pg Pool + conexão ioredis do BullMQ
-│   ├── queries.ts       # claimCompression / finalize / markFailed (SQL centralizado)
+│   ├── queries.ts       # claimCompression / claimConversion / finalize / markFailed (SQL centralizado)
 │   └── s3.ts            # download/upload streaming (R2)
 ├── ffmpeg/
 │   ├── presets.ts       # args por preset (HIGH/MID/LOW)
-│   ├── probe.ts         # duração da fonte (ffmpeg -i)
+│   ├── filters.ts       # escala com dimensões pares, flatten sobre branco
+│   ├── probe.ts         # ffprobe: duração + tipos de stream
 │   └── spawn.ts         # spawn + timeout + nice + stderr + -progress
 ├── jobs/
 │   ├── run-job.ts       # fluxo comum: claim, download, processor, upload, finalize/markFailed
 │   ├── types.ts         # JobProcessor
-│   └── compress/processor.ts
+│   ├── compress/processor.ts
+│   └── convert/         # processor (+ MediaError) e receitas por formato de destino
 ├── progress.ts    # job.updateProgress com throttle (0–99)
 ├── scheduler.ts   # slot único: busca manual nas filas (round-robin), lock, completed/failed
 └── index.ts       # fila → handler + graceful shutdown

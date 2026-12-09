@@ -1,3 +1,5 @@
+import { evenScale } from "./filters"
+
 export type Preset = "HIGH" | "MID" | "LOW"
 
 // ffmpeg arg fragments per preset. The ffmpeg module wraps these as
@@ -27,16 +29,8 @@ function buildArgs(cfg: PresetConfig): string[] {
         "-crf", String(cfg.crf),
         "-pix_fmt", "yuv420p",
     ]
-    // yuv420p subsamples chroma 2x2, so libx264 rejects an odd width or height
-    // ("width not divisible by 2"). Every preset scales, even the ones that keep
-    // the source resolution, because odd-sized sources do exist.
-    if (cfg.maxHeight !== undefined) {
-        // trunc(.../2)*2 on the height as well: min() returns the source height
-        // untouched when it is already under the cap, odd value included.
-        args.push("-vf", `scale=-2:'trunc(min(${cfg.maxHeight},ih)/2)*2'`)
-    } else {
-        args.push("-vf", "scale='trunc(iw/2)*2':'trunc(ih/2)*2'")
-    }
+    // Every preset scales, even HIGH (keeps the resolution): odd sizes exist.
+    args.push("-vf", evenScale(cfg.maxHeight))
     // biome-ignore format: keep each ffmpeg flag on the same line as its value
     args.push(
         "-c:a", "aac",
