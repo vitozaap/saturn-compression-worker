@@ -72,8 +72,8 @@ Three presets, chosen at request time on the API and stored on the row (`preset`
 
 ## Job flow (per job)
 
-1. BullMQ `Worker` receives `{ compressionId }` from the `compressions` queue.
-2. `claimJob(id)` → guarded `QUEUED/PROCESSING → PROCESSING`, returns `{ sourceKey, preset, userId }` or `null` (skip duplicate).
+1. The scheduler (`src/scheduler.ts`) fetches `{ compressionId }` from the `compressions` queue and hands it to `runJob` (`src/jobs/run-job.ts`) with the compression processor (`src/jobs/compress/processor.ts`).
+2. `claimCompression(id)` → guarded `QUEUED/PROCESSING → PROCESSING`, returns `{ sourceKey, preset, userId }` or `null` (skip duplicate).
 3. `job.updateProgress(0)` → SSE shows `PROCESSING`.
 4. Download `sourceKey` from R2 to a temp file.
 5. Probe the source duration (`src/ffmpeg/probe.ts`).
@@ -93,17 +93,19 @@ On any error: on the **last** BullMQ attempt, `markFailed(id, message)`; rethrow
 
 ## Runtime sizing (VPS)
 
-The VPS has **4 vCPU / 18 GB**. Run **2 worker replicas** (`deploy.replicas: 2` in `compose.prod.yml`), **concurrency 1 each**, each capped at **`cpus: "2"`** with ffmpeg `-threads 2` (`src/ffmpeg/spawn.ts`) and `nice 10` so Redis stays responsive. Do not raise `WORKER_CONCURRENCY`: two encodes on the same 2 CPUs just contend. Two containers rather than one with concurrency 2, so a crash/OOM only takes down one encode. Clean temp files always; `/tmp` disk now has to fit **two** sources + outputs at once.
+The VPS has **4 vCPU / 18 GB**. Run **2 worker replicas** (`deploy.replicas: 2` in `compose.prod.yml`), **one job at a time each, across all queues**, each capped at **`cpus: "2"`** with ffmpeg `-threads 2` (`src/ffmpeg/spawn.ts`) and `nice 10` so Redis stays responsive. Do not raise `WORKER_CONCURRENCY` (= scheduler slots): two encodes on the same 2 CPUs just contend. Two containers rather than one with concurrency 2, so a crash/OOM only takes down one encode. Clean temp files always; `/tmp` disk now has to fit **two** sources + outputs at once.
 
-Docker's default `stop_grace_period` is 10s, so a deploy SIGKILLs in-flight encodes (now up to two) before `worker.close()` finishes; they recover through BullMQ's stalled-job handling.
+Docker's default `stop_grace_period` is 10s, so a deploy SIGKILLs in-flight encodes (now up to two) before `scheduler.stop()` finishes; they recover through BullMQ's stalled-job handling.
 
 ## Project structure
 
 - `src/config/` — `env.ts` (zod), `constants.ts` (queue name), `types.ts`
-- `src/db/` — `connections.ts` (pg `Pool` + BullMQ ioredis connection), `queries.ts` (`claimJob`/`finalize`/`markFailed`), `s3.ts` (streaming download/upload)
+- `src/db/` — `connections.ts` (pg `Pool` + BullMQ ioredis connection), `queries.ts` (`claimCompression`, `finalize`/`markFailed` per table), `s3.ts` (streaming download/upload)
 - `src/ffmpeg/` — `presets.ts`, `spawn.ts` (run + timeout + nice + progress), `probe.ts` (source duration)
 - `src/progress.ts` — throttled `job.updateProgress` reporter
-- `src/index.ts` — BullMQ `Worker` wiring + job flow + graceful shutdown
+- `src/jobs/` — `run-job.ts` (generic per-job flow: claim, progress 0, temp dir, download, upload, finalize/markFailed, cleanup), `types.ts` (`JobProcessor`), `compress/processor.ts`
+- `src/scheduler.ts` — single-slot scheduler: fetches jobs manually from every queue (round-robin), renews locks, moves them to completed/failed
+- `src/index.ts` — queue → handler wiring + graceful shutdown
 
 ## Common commands
 
@@ -125,7 +127,7 @@ DATABASE_URL        # same Postgres as the API (SSL for Neon: sslmode=require)
 S3_ENDPOINT         # R2: https://<ACCOUNT_ID>.r2.cloudflarestorage.com (no bucket)
 BUCKET              # R2 bucket (dev uses its own bucket)
 S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY  # R2 API token, Object Read & Write on BUCKET
-WORKER_CONCURRENCY  # default 1
+WORKER_CONCURRENCY  # scheduler slots per replica, across all queues; default 1, keep 1
 ```
 
 The queue Redis reads `~/saturn-queue/.env` (`QUEUE_ENV` secret): `REDIS_API_PASSWORD`, `REDIS_WORKER_PASSWORD` — see `.env.queue.example`.

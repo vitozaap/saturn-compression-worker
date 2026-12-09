@@ -44,9 +44,9 @@ Por job:
 
 **Robustez:**
 
-- **Graceful shutdown** — `SIGTERM`/`SIGINT` → `worker.close()` espera o encode em andamento terminar antes de derrubar o processo (deploy nunca mata um job no meio), depois drena pool do Postgres e conexões Redis.
+- **Graceful shutdown** — `SIGTERM`/`SIGINT` → `scheduler.stop()` para de buscar jobs e espera o encode em andamento terminar antes de derrubar o processo (deploy nunca mata um job no meio), depois drena pool do Postgres e conexões Redis.
 - **Progresso best-effort** — falha no `updateProgress` só é logada, nunca derruba nem atrasa o encode.
-- **`concurrency: 1`** decisão consciente pra VPS pois tem apenas 2 vCPU: dois ffmpeg simultâneos brigam pelos mesmos cores e ambos ficam mais lentos.
+- **Um job por réplica, somando todas as filas** — cada réplica tem 2 vCPU: dois ffmpeg simultâneos brigam pelos mesmos cores e ambos ficam mais lentos. O `src/scheduler.ts` busca os jobs manualmente (round-robin entre as filas) para garantir isso.
 
 ## Presets de compressão
 
@@ -130,14 +130,19 @@ src/
 ├── config/        # env (zod), constantes da fila, types compartilhados
 ├── db/
 │   ├── connections.ts   # pg Pool + conexão ioredis do BullMQ
-│   ├── queries.ts       # claimJob / finalize / markFailed (SQL centralizado)
+│   ├── queries.ts       # claimCompression / finalize / markFailed (SQL centralizado)
 │   └── s3.ts            # download/upload streaming (R2)
 ├── ffmpeg/
 │   ├── presets.ts       # args por preset (HIGH/MID/LOW)
 │   ├── probe.ts         # duração da fonte (ffmpeg -i)
 │   └── spawn.ts         # spawn + timeout + nice + stderr + -progress
+├── jobs/
+│   ├── run-job.ts       # fluxo comum: claim, download, processor, upload, finalize/markFailed
+│   ├── types.ts         # JobProcessor
+│   └── compress/processor.ts
 ├── progress.ts    # job.updateProgress com throttle (0–99)
-└── index.ts       # BullMQ Worker: fluxo do job + graceful shutdown
+├── scheduler.ts   # slot único: busca manual nas filas (round-robin), lock, completed/failed
+└── index.ts       # fila → handler + graceful shutdown
 redis/
 ├── redis.conf     # portas 6379 (interna) e 6380 (TLS), AOF, noeviction
 └── entrypoint.sh  # gera o ACL a partir das senhas do .env e sobe o redis
