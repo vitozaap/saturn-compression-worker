@@ -170,8 +170,9 @@ The queue Redis reads `~/saturn-queue/.env` (`QUEUE_ENV` secret): `REDIS_API_PAS
 
 ## Git workflow
 
-- Conventional Commits, English (matches the API repo).
-- Branch off the default branch; open PRs for review.
+- Branch off `main`: `git fetch && git switch -c <type>/<short-name> origin/main` (`feat`, `fix`, `refactor`, `chore`, `docs`…). There is no `develop` branch.
+- When the work is finished, open **one** PR straight to `main`; it is reviewed before merge. Merging it is the release: a push to `main` builds and deploys the worker to the VPS (`.github/workflows/deploy.yml`).
+- Branch names, commits, and PR titles/descriptions in English, following Conventional Commits (matches the API and web repos).
 
 ## Current status
 
