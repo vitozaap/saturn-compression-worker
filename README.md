@@ -39,11 +39,11 @@ Por job:
 
 1. **Claim idempotente** roda `UPDATE ... SET status = 'PROCESSING' WHERE id = $1 AND status IN ('QUEUED','PROCESSING') RETURNING ...`. Se não retorna row, o job é uma entrega duplicada (já `COMPLETED`/`FAILED`) e é ignorado. `PROCESSING` entra no guard pra permitir retry do BullMQ re-entrar no mesmo job.
 2. **Download streaming** fonte vai do R2 direto pro disco usando `pipeline()`; o vídeo nunca é bufferizado inteiro na RAM (pode ter fontes muito grandes).
-3. **ffmpeg** 9.1 estático (copiado da imagem `mwader/static-ffmpeg` no `Dockerfile`), chamado via `child_process.spawn`, com timeout de 30 min + `SIGKILL` (input corrompido não pode segurar o slot pra sempre), prioridade reduzida (`nice`) pra não precarizar performance de API/Redis na mesma VPS.
+3. **ffmpeg** 9.1 estático (copiado da imagem `mwader/static-ffmpeg` no `Dockerfile`), chamado via `child_process.spawn`, com `-threads 2` no decoder e no encoder (a cota do container), timeout proporcional ao vídeo + `SIGKILL` (input corrompido não pode segurar o slot pra sempre), prioridade reduzida (`nice`) pra não precarizar performance de API/Redis na mesma VPS.
 4. **Progresso** — a duração da fonte vem do `ffprobe`; durante o encode, `-progress pipe:1` dá o tempo já codificado e o worker manda `job.updateProgress(%)`: só quando o inteiro muda, no máximo 1x por segundo, travado em 99 (o 100 é o `COMPLETED`). Sem duração conhecida, segue sem progresso.
 5. **Upload multipart streaming** pelo package `@aws-sdk/lib-storage` sobe o resultado sem bufferizar.
 6. **Finalize** seta status `COMPLETED` + `outputKey`/`outputSize` (`BigInt` — tamanho de vídeo estoura `Number`). Só depois disso o job retorna e o BullMQ emite `completed`, então a API já lê a row no estado final.
-7. **Falha** seta status `FAILED` caso seja na **última tentativa** do BullMQ (3 attempts, backoff exponencial) — ou já na primeira, quando o erro é um `UnrecoverableError` (arquivo inválido na conversão) — e o erro é relançado pro BullMQ gerenciar o retry.
+7. **Falha** seta status `FAILED` caso seja na **última tentativa** do BullMQ (3 attempts, backoff exponencial) — ou já na primeira, quando o erro é um `UnrecoverableError` (arquivo inválido) — e o erro é relançado pro BullMQ gerenciar o retry.
 8. **Sempre** o diretório temporário do job (`/tmp/{id}-XXXX/`) é apagado no `finally`, sem nunca mascarar o erro real do job.
 
 **Robustez:**
@@ -58,9 +58,22 @@ Nomeados por qualidade de saída (libx264 — x265 é caro demais pra 2 vCPU). S
 
 | Preset | CRF | Resolução | x264 preset | Áudio |
 |--------|-----|-----------|-------------|-------|
-| `HIGH` (melhor qualidade) | 22 | original | `slow` | AAC 160k |
+| `HIGH` (melhor qualidade) | 22 | original | `medium` | AAC 160k |
 | `MID` (padrão) | 26 | ≤1080p | `faster` | AAC 128k |
 | `LOW` (menor arquivo) | 30 | ≤720p | `veryfast` | AAC 96k |
+
+O fps da fonte é mantido. Pra não gastar CPU à toa:
+
+- **Fast path:** fonte H.264 8-bit SDR, dentro do teto de resolução e já com poucos bits por pixel (abaixo do que o preset geraria) → só remux (`-c:v copy`), segundos em vez de minutos.
+- **Saída ≥ entrada:** se o encode não ficou menor que a fonte e o vídeo da fonte pode ser copiado, entrega a fonte remuxada.
+- **Áudio:** AAC já no bitrate do preset ou abaixo é copiado.
+- **Timeout** proporcional ao trabalho (frames × pixels de saída), entre 15 min e 4 h.
+
+Benchmark (`src/bench.ts`): roda cada arquivo × preset com os mesmos args do worker e gera um CSV com tempo, CPU, fps, tamanho e VMAF. Na VPS, com a fila parada:
+
+```bash
+docker compose -f compose.prod.yml run --rm -v ~/corpus:/corpus worker node dist/bench.js /corpus > bench.csv
+```
 
 ## Conversões
 
@@ -158,15 +171,17 @@ src/
 │   ├── queries.ts       # claimCompression / claimConversion / finalize / markFailed (SQL centralizado)
 │   └── s3.ts            # download/upload streaming (R2)
 ├── ffmpeg/
-│   ├── presets.ts       # args por preset (HIGH/MID/LOW)
+│   ├── presets.ts       # config por preset, args de encode/remux, fast path, timeout
 │   ├── filters.ts       # escala com dimensões pares, flatten sobre branco
-│   ├── probe.ts         # ffprobe: duração + tipos de stream
-│   └── spawn.ts         # spawn + timeout + nice + stderr + -progress
+│   ├── probe.ts         # ffprobe: duração + info dos streams de vídeo/áudio
+│   └── spawn.ts         # spawn + threads + timeout + nice + stderr + -progress
 ├── jobs/
 │   ├── run-job.ts       # fluxo comum: claim, download, processor, upload, finalize/markFailed
 │   ├── types.ts         # JobProcessor
-│   ├── compress/processor.ts
-│   └── convert/         # processor (+ MediaError) e receitas por formato de destino
+│   ├── errors.ts        # MediaError (arquivo inválido, sem retry)
+│   ├── compress/processor.ts  # fast path / encode / fallback saída ≥ entrada
+│   └── convert/         # processor e receitas por formato de destino
+├── bench.ts       # benchmark de compressão (CSV)
 ├── progress.ts    # job.updateProgress com throttle (0–99)
 ├── scheduler.ts   # slot único: busca manual nas filas (round-robin), lock, completed/failed
 └── index.ts       # fila → handler + graceful shutdown
