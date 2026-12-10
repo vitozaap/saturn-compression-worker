@@ -115,7 +115,7 @@ A conversion runs the same flow through `src/jobs/convert/processor.ts`: `claimC
 
 ## Runtime sizing (VPS)
 
-The VPS has **4 vCPU / 18 GB**. Run **2 worker replicas** (`deploy.replicas: 2` in `compose.prod.yml`), **one job at a time each, across all queues**, each capped at **`cpus: "2"`** with ffmpeg `-threads 2` (`src/ffmpeg/spawn.ts`) and `nice 10` so Redis stays responsive. Do not raise `WORKER_CONCURRENCY` (= scheduler slots): two encodes on the same 2 CPUs just contend. Two containers rather than one with concurrency 2, so a crash/OOM only takes down one encode. Clean temp files always; `/tmp` disk now has to fit **two** sources + outputs at once.
+The VPS has **4 vCPU / 18 GB**. Run **2 worker replicas** (`deploy.replicas: 2` in `compose.prod.yml`), **one job at a time each, across all queues**, each capped at **`cpus: "2"`** with ffmpeg `-threads 2` (`src/ffmpeg/spawn.ts`) and `nice 10` so Redis stays responsive. Do not raise `WORKER_CONCURRENCY` (= scheduler slots): two encodes on the same 2 CPUs just contend. Two containers rather than one with concurrency 2, so a crash/OOM only takes down one encode. Clean temp files always (one dir per job, removed in `finally`); `/tmp` disk has to fit, VPS-wide, **two** sources + outputs at once (plus the decoded PNG of a HEIC — tens of MB for a 12 MP photo).
 
 Docker's default `stop_grace_period` is 10s, so a deploy SIGKILLs in-flight encodes (now up to two) before `scheduler.stop()` finishes; they recover through BullMQ's stalled-job handling.
 
