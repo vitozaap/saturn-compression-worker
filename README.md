@@ -1,6 +1,6 @@
 # Saturn Compression Worker
 
-> **Squish Video Compressor** Worker que consome a fila de jobs, comprime vídeos com ffmpeg e devolve o resultado pro object storage, reportando o progresso em tempo real.
+> **Squish** Worker que consome as filas de jobs, comprime vídeos e converte arquivos (vídeo, áudio e imagem, HEIC incluso) com ffmpeg e devolve o resultado pro object storage, reportando o progresso em tempo real.
 
 [![Deploy](https://github.com/vitozaap/saturn-compression-worker/actions/workflows/deploy.yml/badge.svg)](https://github.com/vitozaap/saturn-compression-worker/actions/workflows/deploy.yml)
 [![Último commit](https://img.shields.io/github/last-commit/vitozaap/saturn-compression-worker)](https://github.com/vitozaap/saturn-compression-worker/commits)
@@ -11,42 +11,46 @@ Usado em conjunto com [saturn-api](https://github.com/vitozaap/saturn-api). Os d
 
 | Contrato | Valor |
 |----------|-------|
-| Fila BullMQ | `"compressions"`, payload `{ compressionId }` |
-| Banco | tabela `Compression` (a API é dona do schema e das migrations; o worker só lê/atualiza) |
+| Filas BullMQ | `"compressions"`, payload `{ compressionId }`; `"conversions"`, payload `{ conversionId }` |
+| Banco | tabelas `compression` e `conversion` (a API é dona do schema e das migrations; o worker só lê/atualiza) |
 | Eventos da fila | `job.updateProgress(n)` (0–100) logo após o claim e durante o encode; `completed`/`failed` emitidos pelo BullMQ. A API escuta via `QueueEvents` e repassa pelo SSE |
 
 ## Como funciona
 
 ```mermaid
 flowchart LR
-    Q[BullMQ<br/>fila compressions] -->|"{ compressionId }"| C[claim<br/>UPDATE guardado]
+    QC[fila compressions] -->|"{ compressionId }"| S[scheduler<br/>1 job por réplica,<br/>round-robin]
+    QV[fila conversions] -->|"{ conversionId }"| S
+    S --> C[claim<br/>UPDATE guardado]
     C -->|null = duplicado, skip| X[fim]
     C --> P0[updateProgress 0]
     P0 --> D[download fonte<br/>R2 → disco, streaming]
-    D --> PR[probe da duração]
-    PR --> F[ffmpeg<br/>preset HIGH/MID/LOW]
+    D --> PR[ffprobe<br/>duração + streams]
+    PR --> F[ffmpeg<br/>preset ou receita do formato]
     F -.->|-progress| P[updateProgress n]
     F --> U[upload resultado<br/>disco → R2, multipart]
     U --> Z[finalize<br/>COMPLETED + outputSize]
     Z --> E[BullMQ emite completed]
 ```
 
+Cada réplica pega **um job por vez, de qualquer uma das filas**: o `src/scheduler.ts` busca os jobs manualmente, alternando entre as filas, renova o lock enquanto o job roda e o move para `completed`/`failed`. O fluxo comum fica em `src/jobs/run-job.ts`; o que muda por fila (claim, ffmpeg, chave de saída, mensagem de erro) fica no processor de cada uma (`src/jobs/compress/`, `src/jobs/convert/`).
+
 Por job:
 
 1. **Claim idempotente** roda `UPDATE ... SET status = 'PROCESSING' WHERE id = $1 AND status IN ('QUEUED','PROCESSING') RETURNING ...`. Se não retorna row, o job é uma entrega duplicada (já `COMPLETED`/`FAILED`) e é ignorado. `PROCESSING` entra no guard pra permitir retry do BullMQ re-entrar no mesmo job.
 2. **Download streaming** fonte vai do R2 direto pro disco usando `pipeline()`; o vídeo nunca é bufferizado inteiro na RAM (pode ter fontes muito grandes).
-3. **ffmpeg** Usado via binário do `ffmpeg-static` via `child_process.spawn`, com timeout de 30 min + `SIGKILL` (input corrompido não pode segurar o slot pra sempre), prioridade reduzida (`nice`) pra não precarizar performance de API/Redis na mesma VPS.
-4. **Progresso** — a duração da fonte vem de `ffmpeg -i` (o `ffmpeg-static` não traz ffprobe); durante o encode, `-progress pipe:1` dá o tempo já codificado e o worker manda `job.updateProgress(%)`: só quando o inteiro muda, no máximo 1x por segundo, travado em 99 (o 100 é o `COMPLETED`). Sem duração conhecida, segue sem progresso.
+3. **ffmpeg** 9.1 estático (copiado da imagem `mwader/static-ffmpeg` no `Dockerfile`), chamado via `child_process.spawn`, com timeout de 30 min + `SIGKILL` (input corrompido não pode segurar o slot pra sempre), prioridade reduzida (`nice`) pra não precarizar performance de API/Redis na mesma VPS.
+4. **Progresso** — a duração da fonte vem do `ffprobe`; durante o encode, `-progress pipe:1` dá o tempo já codificado e o worker manda `job.updateProgress(%)`: só quando o inteiro muda, no máximo 1x por segundo, travado em 99 (o 100 é o `COMPLETED`). Sem duração conhecida, segue sem progresso.
 5. **Upload multipart streaming** pelo package `@aws-sdk/lib-storage` sobe o resultado sem bufferizar.
 6. **Finalize** seta status `COMPLETED` + `outputKey`/`outputSize` (`BigInt` — tamanho de vídeo estoura `Number`). Só depois disso o job retorna e o BullMQ emite `completed`, então a API já lê a row no estado final.
-7. **Falha** seta status `FAILED` caso seja na **última tentativa** do BullMQ (3 attempts, backoff exponencial) e o erro é relançado pro BullMQ gerenciar o retry.
-8. **Sempre** temp files deletados no `finally`, com `Promise.allSettled` pra nunca mascarar o erro real do job.
+7. **Falha** seta status `FAILED` caso seja na **última tentativa** do BullMQ (3 attempts, backoff exponencial) — ou já na primeira, quando o erro é um `UnrecoverableError` (arquivo inválido na conversão) — e o erro é relançado pro BullMQ gerenciar o retry.
+8. **Sempre** o diretório temporário do job (`/tmp/{id}-XXXX/`) é apagado no `finally`, sem nunca mascarar o erro real do job.
 
 **Robustez:**
 
-- **Graceful shutdown** — `SIGTERM`/`SIGINT` → `worker.close()` espera o encode em andamento terminar antes de derrubar o processo (deploy nunca mata um job no meio), depois drena pool do Postgres e conexões Redis.
+- **Graceful shutdown** — `SIGTERM`/`SIGINT` → `scheduler.stop()` para de buscar jobs e espera o encode em andamento terminar antes de derrubar o processo, depois drena pool do Postgres e conexões Redis. O Docker só espera 10 s (`stop_grace_period` padrão): um encode mais longo é morto no deploy e volta pela recuperação de jobs travados (stalled) do BullMQ.
 - **Progresso best-effort** — falha no `updateProgress` só é logada, nunca derruba nem atrasa o encode.
-- **`concurrency: 1`** decisão consciente pra VPS pois tem apenas 2 vCPU: dois ffmpeg simultâneos brigam pelos mesmos cores e ambos ficam mais lentos.
+- **Um job por réplica, somando todas as filas** — cada réplica tem 2 vCPU: dois ffmpeg simultâneos brigam pelos mesmos cores e ambos ficam mais lentos. O `src/scheduler.ts` busca os jobs manualmente (round-robin entre as filas) para garantir isso.
 
 ## Presets de compressão
 
@@ -55,8 +59,25 @@ Nomeados por qualidade de saída (libx264 — x265 é caro demais pra 2 vCPU). S
 | Preset | CRF | Resolução | x264 preset | Áudio |
 |--------|-----|-----------|-------------|-------|
 | `HIGH` (melhor qualidade) | 22 | original | `slow` | AAC 160k |
-| `MID` (padrão) | 26 | ≤1080p | `medium` | AAC 128k |
+| `MID` (padrão) | 26 | ≤1080p | `faster` | AAC 128k |
 | `LOW` (menor arquivo) | 30 | ≤720p | `veryfast` | AAC 96k |
+
+## Conversões
+
+Um arquivo por job. A API valida o par origem → destino contra a matriz dela antes de enfileirar (vídeo → MP4/WEBM/MOV/MKV/GIF/MP3/M4A/WAV; GIF → MP4/WEBM; imagem, HEIC incluso → JPG/PNG/WEBP/AVIF). A saída vai pra `converted/{userId}/{conversionId}.{ext}` com o `Content-Type` do formato.
+
+| Destino | Encode |
+|---------|--------|
+| MP4 / MOV / MKV | H.264 (`faster`, CRF 23) + AAC 160k, resolução original |
+| WEBM | VP9 (`realtime`, cpu-used 8) + Opus 128k |
+| GIF | 12 fps, até 480 px de largura, paleta própria, sem som, **primeiros 15 s** |
+| MP3 / M4A / WAV | só o áudio: MP3 VBR, AAC 192k, PCM 16 bits |
+| JPG / AVIF | um frame; transparência vira fundo branco |
+| PNG / WEBP | um frame; mantém a transparência |
+
+- **HEIC** (foto de iPhone) é decodificado pra PNG antes: o ffmpeg monta a grade de tiles com um filtergraph interno, que não aceita outro filtro em cima. A orientação da foto é aplicada nessa etapa.
+- **Arquivo inválido** (o `ffprobe` não lê, ou destino de áudio sem áudio na origem) falha na primeira tentativa, com mensagem amigável no `error`. Outras falhas gravam "Falha ao converter o arquivo." e deixam o erro completo no log.
+- Imagens não têm progresso ao vivo (vão de 0 direto pra `COMPLETED`).
 
 ## Tecnologias
 
@@ -66,7 +87,7 @@ Nomeados por qualidade de saída (libx264 — x265 é caro demais pra 2 vCPU). S
 | Fila | [BullMQ](https://docs.bullmq.io/) (consumer) + [ioredis](https://github.com/redis/ioredis) |
 | Banco | PostgreSQL via [pg](https://node-postgres.com/) usando puramente SQL. |
 | Object storage | [Cloudflare R2](https://developers.cloudflare.com/r2/) via AWS SDK v3 (API S3) + [lib-storage](https://www.npmjs.com/package/@aws-sdk/lib-storage) |
-| Vídeo | [ffmpeg-static](https://www.npmjs.com/package/ffmpeg-static) binário embutido via `child_process` |
+| Vídeo | ffmpeg 9.1 estático ([static-ffmpeg](https://github.com/wader/static-ffmpeg), fixado por digest) via `child_process` |
 | Validação | [zod](https://zod.dev/) (env fail-fast no boot) |
 | Lint / format | [Biome](https://biomejs.dev/) |
 | Deploy | Docker multi-stage → [ghcr.io](https://ghcr.io) → VPS ARM via GitHub Actions |
@@ -75,10 +96,10 @@ Nomeados por qualidade de saída (libx264 — x265 é caro demais pra 2 vCPU). S
 
 ## Rodando localmente
 
-Pré-requisitos: Node 24+, Postgres e Redis acessíveis (o `compose.dev.yml` do [saturn-api](https://github.com/vitozaap/saturn-api) sobe os dois) e o bucket de dev no R2.
+Pré-requisitos: Node 24+, ffmpeg 7.1+ no `PATH` (`brew install ffmpeg`; ou aponte `FFMPEG_PATH`), Postgres e Redis acessíveis (o `compose.dev.yml` do [saturn-api](https://github.com/vitozaap/saturn-api) sobe os dois) e o bucket de dev no R2.
 
 ```bash
-# 1. Dependências (baixa o binário do ffmpeg no postinstall)
+# 1. Dependências (o ffmpeg vem do sistema: brew install ffmpeg)
 npm ci
 
 # 2. Ambiente
@@ -95,6 +116,10 @@ npm run dev
 | `S3_ENDPOINT` | R2: `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` (sem o bucket) |
 | `BUCKET` | Bucket dos vídeos no R2 (dev usa um bucket próprio) |
 | `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | Chaves de um token de API do R2 (Object Read & Write no bucket) |
+| `WORKER_CONCURRENCY` | Jobs simultâneos por réplica, somando as duas filas (padrão e recomendado: `1`) |
+| `FFMPEG_PATH` / `FFPROBE_PATH` | Opcional: caminho dos binários (padrão: os do `PATH`) |
+
+O ffmpeg do brew não tem `libwebp`: saída WEBP só funciona na imagem Docker (`docker compose -f compose.dev.yml`).
 
 Outros comandos:
 
@@ -130,14 +155,21 @@ src/
 ├── config/        # env (zod), constantes da fila, types compartilhados
 ├── db/
 │   ├── connections.ts   # pg Pool + conexão ioredis do BullMQ
-│   ├── queries.ts       # claimJob / finalize / markFailed (SQL centralizado)
+│   ├── queries.ts       # claimCompression / claimConversion / finalize / markFailed (SQL centralizado)
 │   └── s3.ts            # download/upload streaming (R2)
 ├── ffmpeg/
 │   ├── presets.ts       # args por preset (HIGH/MID/LOW)
-│   ├── probe.ts         # duração da fonte (ffmpeg -i)
+│   ├── filters.ts       # escala com dimensões pares, flatten sobre branco
+│   ├── probe.ts         # ffprobe: duração + tipos de stream
 │   └── spawn.ts         # spawn + timeout + nice + stderr + -progress
+├── jobs/
+│   ├── run-job.ts       # fluxo comum: claim, download, processor, upload, finalize/markFailed
+│   ├── types.ts         # JobProcessor
+│   ├── compress/processor.ts
+│   └── convert/         # processor (+ MediaError) e receitas por formato de destino
 ├── progress.ts    # job.updateProgress com throttle (0–99)
-└── index.ts       # BullMQ Worker: fluxo do job + graceful shutdown
+├── scheduler.ts   # slot único: busca manual nas filas (round-robin), lock, completed/failed
+└── index.ts       # fila → handler + graceful shutdown
 redis/
 ├── redis.conf     # portas 6379 (interna) e 6380 (TLS), AOF, noeviction
 └── entrypoint.sh  # gera o ACL a partir das senhas do .env e sobe o redis
@@ -149,6 +181,8 @@ compose.queue.yml  # Redis da fila (deployado em ~/saturn-queue)
 ## Referências
 
 - [BullMQ — workers e concorrência](https://docs.bullmq.io/guide/workers/concurrency)
+- [BullMQ — buscando jobs manualmente](https://docs.bullmq.io/patterns/manually-fetching-jobs)
+- [static-ffmpeg — ffmpeg/ffprobe estáticos multi-arch](https://github.com/wader/static-ffmpeg)
 - [ffmpeg — guia de encoding H.264 (CRF)](https://trac.ffmpeg.org/wiki/Encode/H.264)
 - [Node.js — stream.pipeline e backpressure](https://nodejs.org/api/stream.html#streampipelinesource-transforms-destination-callback)
 - [Cloudflare R2 — compatibilidade com a API S3](https://developers.cloudflare.com/r2/api/s3/api/)

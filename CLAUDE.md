@@ -1,20 +1,20 @@
 # CLAUDE.md
 
-Guidance for working in this repository (the **worker** of the Saturn Video Compressor project).
+Guidance for working in this repository (the **worker** of Squish/Proteu — video compressor and media converter; the repo keeps the legacy `saturn` name).
 
 ## What this is
 
-The **compression worker** (data plane) of the Saturn video compressor. It consumes a **BullMQ** queue, downloads the source video from object storage, runs **ffmpeg** to compress it, uploads the result back, and updates the compression row in Postgres.
+The **worker** (data plane) of the compressor and the converter. It consumes two **BullMQ** queues (`compressions`, `conversions`), downloads the source from object storage, runs **ffmpeg** (compress, or convert to another format), uploads the result back, and updates the row in Postgres.
 
 It is a **separate repo** from the control-plane API (`saturn-api`). This worker and the queue Redis run on the VPS (Oracle); the API runs on Railway; object storage is Cloudflare R2.
 
 ## Relationship to the API (`saturn-api`)
 
-- **API** = control plane: authenticates users, issues presigned upload URLs, tracks `Compression` rows, and — on `confirm-upload` — **enqueues** a job to BullMQ.
+- **API** = control plane: authenticates users, issues presigned upload URLs, tracks `Compression`/`Conversion` rows, and — on `confirm-upload` — **enqueues** a job to BullMQ.
 - **This worker** = data plane: consumes the queue, runs ffmpeg, and finalizes the row.
 - The two communicate only through shared **contracts** (never import each other's code):
-  - **Queue:** BullMQ queue name `"compressions"`, job payload `{ compressionId: string }`.
-  - **Database:** the Postgres `Compression` table. The **API owns the schema and migrations** — this worker only reads/updates rows, and **never runs migrations**.
+  - **Queues:** `"compressions"` (job `compress`, payload `{ compressionId: string }`) and `"conversions"` (job `convert`, payload `{ conversionId: string }`); `jobId` = the row id, 3 attempts with exponential backoff.
+  - **Database:** the Postgres `compression` and `conversion` tables. The **API owns the schema and migrations** — this worker only reads/updates rows, and **never runs migrations**.
   - **Queue events (SSE):** the API listens to the queue's BullMQ `QueueEvents` to feed its SSE stream — there is **no pub/sub**. The worker's side of that contract:
     - `job.updateProgress(n)`, `n` an integer in 0–100, **right after the claim** (that is what flips the client to `PROCESSING`) and during the encode (`src/progress.ts`).
     - The row must hold the final state **before** the processor returns/throws: BullMQ emits `completed`/`failed` at that moment and the API reads the row on those events. `finalize`/`markFailed` therefore always run before returning/rethrowing.
@@ -23,9 +23,9 @@ It is a **separate repo** from the control-plane API (`saturn-api`). This worker
 
 - **Runtime/language:** Node.js + TypeScript, **CommonJS** (`"type": "commonjs"`). Relative imports are **extensionless** (`"./db"`, not `"./db.js"`).
 - **Queue:** `bullmq` (consume) + `ioredis`.
-- **Database:** **`pg`** (native driver, raw SQL — no Prisma). The DB surface is tiny (3 queries), so a generated client / schema duplication isn't worth it.
+- **Database:** **`pg`** (native driver, raw SQL — no Prisma). The DB surface is tiny (4 queries), so a generated client / schema duplication isn't worth it.
 - **Object storage:** Cloudflare R2 through its S3 API — `@aws-sdk/client-s3` + `@aws-sdk/lib-storage` (streaming up/download for large files). Client in `src/db/s3.ts`: `region: "auto"`, path-style, checksums only `WHEN_REQUIRED` (R2's checksum support differs from S3's).
-- **ffmpeg:** `ffmpeg-static` binary, spawned via `child_process` (no wrapper lib).
+- **ffmpeg:** **9.1**, static `ffmpeg` + `ffprobe` copied into the image from `mwader/static-ffmpeg` (pinned by digest in the `Dockerfile`; fully static, libc included, so they run on alpine). Spawned via `child_process` (no wrapper lib), binaries from `FFMPEG_PATH`/`FFPROBE_PATH` (default: `ffmpeg`/`ffprobe` on `PATH`). 7.1+ is required to read HEIC (HEIF tile grids). Locally, `brew install ffmpeg` — but brew's build has **no `libwebp`**, so WEBP output only works in the image (`docker compose -f compose.dev.yml`).
 - **Validation:** `zod` (env). **Errors:** `@sentry/node`.
 - **Lint/format:** Biome (`biome.jsonc`) — 4 spaces, no semicolons, double quotes, 120 cols; only TS/JS/JSON formatted (Markdown/YAML off, JSON at 2 spaces); organize-imports off. ffmpeg argument arrays carry `// biome-ignore format` so each flag stays next to its value — keep that when adding args.
 
@@ -42,14 +42,14 @@ A single self-hosted Redis on the VPS, **owned and deployed by this repo** (`com
 
 ## Data model (owned by the API)
 
-Single `Compression` table. This worker only touches these columns:
+Two tables, `compression` and `conversion`. This worker only touches these columns:
 
-- reads: `sourceKey`, `preset`, `userId`
-- writes: `status`, `outputKey`, `outputSize`, `completedAt`, `error`
+- reads: `sourceKey`, `userId`, plus `preset` (compression) or `sourceFormat`/`targetFormat` (conversion — `MediaFormat` enum, arrives as text: `'HEIC'`, `'JPG'`…)
+- writes (both): `status`, `outputKey`, `outputSize`, `completedAt`, `error`
 
 Conventions when writing raw SQL against it:
 
-- **camelCase columns must be double-quoted** (`"sourceKey"`, `"userId"`, `"outputKey"`, `"outputSize"`, `"completedAt"`). Postgres folds unquoted identifiers to lowercase, so `SELECT sourceKey` → `sourcekey` → "column does not exist". All-lowercase columns (`id`, `status`, `preset`, `error`, `filename`) need no quotes.
+- **camelCase columns must be double-quoted** (`"sourceKey"`, `"userId"`, `"sourceFormat"`, `"targetFormat"`, `"outputKey"`, `"outputSize"`, `"completedAt"`). Postgres folds unquoted identifiers to lowercase, so `SELECT sourceKey` → `sourcekey` → "column does not exist". All-lowercase columns (`id`, `status`, `preset`, `error`, `filename`) need no quotes.
 - **Single quotes = string literal** (`'PROCESSING'`), double quotes = identifier/column. Easy to mix up.
 - **Sizes are `BigInt` (`int8`).** `pg` returns them as **strings**; pass them back as strings. Never `Number()` a large size — precision loss beyond 2^53.
 - Keep all column names / SQL centralized in `src/db/queries.ts` so a schema change from the API is a one-file update.
@@ -70,10 +70,30 @@ Three presets, chosen at request time on the API and stored on the row (`preset`
 | `MID` (default) | 26 | ≤1080p | `faster` | 128k |
 | `LOW` (smallest file) | 30 | ≤720p | `veryfast` | 96k |
 
+## Conversion recipes
+
+One file per job; the API validated the pair against its matrix (`conversion.formats.ts` in the API) before enqueueing. Recipes live in `src/jobs/convert/recipes.ts`; the output file gets the target's extension (that picks the muxer) and goes to `converted/{userId}/{conversionId}.{ext}` with the target's `Content-Type`.
+
+| Target | Encode | Notes |
+|--------|--------|-------|
+| `MP4`, `MOV`, `MKV` | libx264 `faster` CRF 23, yuv420p, even dims + AAC 160k | `+faststart` on MP4/MOV; keeps resolution |
+| `WEBM` | libvpx-vp9 CRF 33, **`-deadline realtime -cpu-used 8`** + Opus 128k | "good"/cpu-used 5 was ~5x slower at the same SSIM (~60% smaller file) |
+| `GIF` | 12 fps, ≤480 px wide, palettegen/paletteuse, no audio | **first 15 s** only |
+| `MP3` / `M4A` / `WAV` | libmp3lame `-q:a 2` / AAC 192k / pcm_s16le | first audio stream; no audio → `MediaError` |
+| `JPG` | mjpeg `-q:v 2` | flattened on white (alpha would show garbage RGB) |
+| `PNG` | png | keeps alpha |
+| `WEBP` | libwebp quality 85 | keeps alpha |
+| `AVIF` | libaom-av1 still picture, CRF 30, cpu-used 6 | smaller than libsvtav1 at the same speed; drops alpha → flattened on white |
+
+- **Video maps:** `-map 0:v:0 -map 0:a:0? -sn -dn` — subtitle/data/extra tracks are dropped (the target may not accept them). **Images take no `-map`:** for HEIC the default selection is the stitched tile grid; `0:v:0` would be one 512×512 tile.
+- **HEIC** is decoded to `heic.png` in the job's temp dir first: ffmpeg stitches the tile grid with an internal complex filtergraph, and a `-vf` (the flatten) can't be added to such a stream. EXIF/HEIF orientation is applied on decode.
+- **Content check:** `probeMedia` (ffprobe) runs before encoding. Unreadable file / no streams → "O arquivo não é uma mídia válida."; audio target without audio → "O vídeo não tem áudio.". Both are `MediaError` (an `UnrecoverableError`): no retries, the row goes `FAILED` on the first attempt. Any other error is stored as "Falha ao converter o arquivo." (the real error, ffmpeg stderr included, goes to the logs). Compressions still store the raw error message.
+- Images have no live progress (0 → `COMPLETED`); video/audio progress is relative to `min(duration, 15 s)` for GIF.
+
 ## Job flow (per job)
 
-1. BullMQ `Worker` receives `{ compressionId }` from the `compressions` queue.
-2. `claimJob(id)` → guarded `QUEUED/PROCESSING → PROCESSING`, returns `{ sourceKey, preset, userId }` or `null` (skip duplicate).
+1. The scheduler (`src/scheduler.ts`) fetches `{ compressionId }` from the `compressions` queue and hands it to `runJob` (`src/jobs/run-job.ts`) with the compression processor (`src/jobs/compress/processor.ts`).
+2. `claimCompression(id)` → guarded `QUEUED/PROCESSING → PROCESSING`, returns `{ sourceKey, preset, userId }` or `null` (skip duplicate).
 3. `job.updateProgress(0)` → SSE shows `PROCESSING`.
 4. Download `sourceKey` from R2 to a temp file.
 5. Probe the source duration (`src/ffmpeg/probe.ts`).
@@ -82,28 +102,32 @@ Three presets, chosen at request time on the API and stored on the row (`preset`
 8. `finalize({ compressionId, outputKey, outputSize })` → `COMPLETED`. Returning makes BullMQ emit `completed` → SSE shows `COMPLETED`.
 9. `finally`: delete temp files.
 
-On any error: on the **last** BullMQ attempt, `markFailed(id, message)`; rethrow so BullMQ handles retry/backoff (and emits `failed`).
+On any error: on the **last** BullMQ attempt (or right away for an `UnrecoverableError`), `markFailed(id, processor.errorMessage(err))`; rethrow so BullMQ handles retry/backoff (and emits `failed`).
+
+A conversion runs the same flow through `src/jobs/convert/processor.ts`: `claimConversion` → download → `probeMedia` (content check) → recipe for `targetFormat` → upload to `converted/{userId}/{conversionId}.{ext}` → `finalize`.
 
 ### Progress
 
-- **Duration:** `ffmpeg-static` has no ffprobe, so `probe.ts` runs `ffmpeg -i <input>` (header only, exits with an expected error) and parses `Duration:`. Unknown duration (`N/A`, probe failure) → no live progress, the client just sees `PROCESSING` until the end.
+- **Duration:** `probe.ts` runs `ffprobe` (JSON: format duration + stream types). Unknown duration (`N/A`, probe failure) → no live progress, the client just sees `PROCESSING` until the end.
 - **Encode:** `runFfmpeg(..., onProgress)` adds `-nostats -progress pipe:1` and reads `out_time_us` from stdout. Without `onProgress`, stdout stays ignored (a pipe nobody reads would stall ffmpeg).
 - **Reporter** (`src/progress.ts`): integer percent, sent only when it changes and at most once per second, **capped at 99** (100 is the `COMPLETED` status, after upload + finalize). Fire-and-forget: a Redis error is logged and never fails the job.
 - Progress covers the encode only; during download it sits at 0 and during upload at 99. With R2 both now go over the internet, so large files spend noticeable time there — a candidate for per-phase progress.
 
 ## Runtime sizing (VPS)
 
-The VPS has **4 vCPU / 18 GB**. Run **2 worker replicas** (`deploy.replicas: 2` in `compose.prod.yml`), **concurrency 1 each**, each capped at **`cpus: "2"`** with ffmpeg `-threads 2` (`src/ffmpeg/spawn.ts`) and `nice 10` so Redis stays responsive. Do not raise `WORKER_CONCURRENCY`: two encodes on the same 2 CPUs just contend. Two containers rather than one with concurrency 2, so a crash/OOM only takes down one encode. Clean temp files always; `/tmp` disk now has to fit **two** sources + outputs at once.
+The VPS has **4 vCPU / 18 GB**. Run **2 worker replicas** (`deploy.replicas: 2` in `compose.prod.yml`), **one job at a time each, across all queues**, each capped at **`cpus: "2"`** with ffmpeg `-threads 2` (`src/ffmpeg/spawn.ts`) and `nice 10` so Redis stays responsive. Do not raise `WORKER_CONCURRENCY` (= scheduler slots): two encodes on the same 2 CPUs just contend. Two containers rather than one with concurrency 2, so a crash/OOM only takes down one encode. Clean temp files always (one dir per job, removed in `finally`); `/tmp` disk has to fit, VPS-wide, **two** sources + outputs at once (plus the decoded PNG of a HEIC — tens of MB for a 12 MP photo).
 
-Docker's default `stop_grace_period` is 10s, so a deploy SIGKILLs in-flight encodes (now up to two) before `worker.close()` finishes; they recover through BullMQ's stalled-job handling.
+Docker's default `stop_grace_period` is 10s, so a deploy SIGKILLs in-flight encodes (now up to two) before `scheduler.stop()` finishes; they recover through BullMQ's stalled-job handling.
 
 ## Project structure
 
-- `src/config/` — `env.ts` (zod), `constants.ts` (queue name), `types.ts`
-- `src/db/` — `connections.ts` (pg `Pool` + BullMQ ioredis connection), `queries.ts` (`claimJob`/`finalize`/`markFailed`), `s3.ts` (streaming download/upload)
-- `src/ffmpeg/` — `presets.ts`, `spawn.ts` (run + timeout + nice + progress), `probe.ts` (source duration)
+- `src/config/` — `env.ts` (zod), `constants.ts` (queue names), `types.ts`
+- `src/db/` — `connections.ts` (pg `Pool` + BullMQ ioredis connection), `queries.ts` (`claimCompression`/`claimConversion`, `finalize`/`markFailed` per table), `s3.ts` (streaming download/upload)
+- `src/ffmpeg/` — `presets.ts`, `filters.ts` (even-dimension scale, flatten on white), `spawn.ts` (run + timeout + nice + progress), `probe.ts` (ffprobe: duration + stream types)
 - `src/progress.ts` — throttled `job.updateProgress` reporter
-- `src/index.ts` — BullMQ `Worker` wiring + job flow + graceful shutdown
+- `src/jobs/` — `run-job.ts` (generic per-job flow: claim, progress 0, temp dir, download, upload, finalize/markFailed, cleanup), `types.ts` (`JobProcessor`), `compress/processor.ts`, `convert/` (`processor.ts` + `MediaError`, `recipes.ts`)
+- `src/scheduler.ts` — single-slot scheduler: fetches jobs manually from every queue (round-robin), renews locks, moves them to completed/failed
+- `src/index.ts` — queue → handler wiring + graceful shutdown
 
 ## Common commands
 
@@ -125,7 +149,8 @@ DATABASE_URL        # same Postgres as the API (SSL for Neon: sslmode=require)
 S3_ENDPOINT         # R2: https://<ACCOUNT_ID>.r2.cloudflarestorage.com (no bucket)
 BUCKET              # R2 bucket (dev uses its own bucket)
 S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY  # R2 API token, Object Read & Write on BUCKET
-WORKER_CONCURRENCY  # default 1
+WORKER_CONCURRENCY  # scheduler slots per replica, across all queues; default 1, keep 1
+FFMPEG_PATH, FFPROBE_PATH  # optional; default: ffmpeg/ffprobe on PATH
 ```
 
 The queue Redis reads `~/saturn-queue/.env` (`QUEUE_ENV` secret): `REDIS_API_PASSWORD`, `REDIS_WORKER_PASSWORD` — see `.env.queue.example`.
@@ -137,4 +162,4 @@ The queue Redis reads `~/saturn-queue/.env` (`QUEUE_ENV` secret): `REDIS_API_PAS
 
 ## Current status
 
-The job flow is built and deployed. `HANDOFF.md` is a historical snapshot from the scaffolding phase (2026-07-13) — this file is the source of truth.
+Compression is built and deployed; the converter (`conversions` queue) is built. `HANDOFF.md` is a historical snapshot from the scaffolding phase (2026-07-13) — this file is the source of truth.
