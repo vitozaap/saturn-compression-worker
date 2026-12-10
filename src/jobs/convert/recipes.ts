@@ -2,7 +2,7 @@ import type { MediaFormat } from "../../config/types"
 import { evenScale, FLATTEN_ON_WHITE } from "../../ffmpeg/filters"
 
 // How to produce each target format. runFfmpeg wraps args as
-// [ "-i", input, ...args, "-threads", "2", output ]; the output file gets the
+// [ "-threads", "2", "-i", input, ...args, "-threads", "2", output ]; the output file gets the
 // target's extension, which is what makes ffmpeg pick the muxer.
 export type Recipe = {
     // Output extension: the API's FORMAT_EXTENSION, also used in the R2 key.

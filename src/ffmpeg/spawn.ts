@@ -3,26 +3,33 @@ import os from "node:os"
 import { createInterface } from "node:readline"
 import { env } from "../config/env"
 
-// Hard ceiling per encode. A stuck ffmpeg (corrupt input, weird codec) would
-// otherwise hold the single worker slot forever.
-const TIMEOUT_MS = 30 * 60 * 1000
+// Default ceiling per run. A stuck ffmpeg (corrupt input, weird codec) would
+// otherwise hold the single worker slot forever. Compressions pass their own,
+// sized to the video (src/ffmpeg/presets.ts encodeTimeoutMs).
+export const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000
+
+// Threads per ffmpeg component, matching the container's cpu quota (compose
+// cpus: "2" per replica: 2 workers x 2 CPUs on the 4-vCPU VPS). ffmpeg's
+// "auto" counts the HOST's cores, not the quota, so it would oversubscribe.
+const THREADS = "2"
 
 // Keep only the tail of stderr. ffmpeg can print a lot; the real error is
 // always at the end, and queries.markFailed slices to 2000 chars anyway.
 const STDERR_CAP = 8 * 1024
 
-// onProgress receives the encoded output time in seconds, about twice a second.
-// When it's given, ffmpeg writes machine-readable progress to stdout
-// (`-progress pipe:1`); otherwise stdout stays ignored — a piped stdout nobody
-// reads would fill up and stall ffmpeg.
-export function runFfmpeg(
-    input: string,
-    args: string[],
-    output: string,
-    onProgress?: (encodedSeconds: number) => void,
-): Promise<void> {
+export type RunOptions = {
+    // Receives the encoded output time in seconds, about twice a second.
+    // When it's given, ffmpeg writes machine-readable progress to stdout
+    // (`-progress pipe:1`); otherwise stdout stays ignored — a piped stdout
+    // nobody reads would fill up and stall ffmpeg.
+    onProgress?: (encodedSeconds: number) => void
+    timeoutMs?: number
+}
+
+export function runFfmpeg(input: string, args: string[], output: string, opts: RunOptions = {}): Promise<void> {
     // A missing binary surfaces as a spawn ENOENT through the 'error' handler.
     const bin = env.FFMPEG_PATH
+    const { onProgress, timeoutMs = DEFAULT_TIMEOUT_MS } = opts
 
     return new Promise<void>((resolve, reject) => {
         const child = spawn(
@@ -36,13 +43,13 @@ export function runFfmpeg(
                 // the human-readable stats line from stderr.
                 ...(onProgress ? ["-nostats", "-progress", "pipe:1"] : []),
                 "-y",                 // overwrite output (a retry may have left one)
+                "-filter_threads", THREADS,
+                // Before -i: the DECODER's threads (HEVC 4K decode is heavy).
+                "-threads", THREADS,
                 "-i", input,
                 ...args,
-                // Cap x264 threads to the container's cpu quota (compose cpus: "2",
-                // per replica: 2 workers x 2 CPUs on the 4-vCPU VPS).
-                // Without this ffmpeg spawns threads for every host core and
-                // concurrent jobs thrash; a lone job still gets both cores.
-                "-threads", "2",
+                // After the args: the ENCODER's threads (x264, vp9...).
+                "-threads", THREADS,
                 output,
             ],
             { stdio: ["ignore", onProgress ? "pipe" : "ignore", "pipe"] },
@@ -79,7 +86,7 @@ export function runFfmpeg(
         const timer = setTimeout(() => {
             timedOut = true
             child.kill("SIGKILL")
-        }, TIMEOUT_MS)
+        }, timeoutMs)
 
         // spawn itself failed (e.g. ENOENT) — no exit event will follow.
         child.on("error", (err) => {
@@ -90,7 +97,7 @@ export function runFfmpeg(
         child.on("close", (code, signal) => {
             clearTimeout(timer)
             if (timedOut) {
-                reject(new Error(`ffmpeg timed out after ${TIMEOUT_MS}ms`))
+                reject(new Error(`ffmpeg timed out after ${timeoutMs}ms`))
             } else if (code === 0) {
                 resolve()
             } else {

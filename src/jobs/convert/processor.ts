@@ -5,15 +5,10 @@ import type { ClaimedConversion } from "../../config/types"
 import { claimConversion, finalize, markFailed } from "../../db/queries"
 import { probeMedia } from "../../ffmpeg/probe"
 import { runFfmpeg } from "../../ffmpeg/spawn"
+import { INVALID_MEDIA, MediaError } from "../errors"
 import type { JobProcessor } from "../types"
 import { recipeFor } from "./recipes"
 
-// Problems with the file itself: retrying can't help, so it is an
-// UnrecoverableError (BullMQ skips the remaining attempts and the runner marks
-// the row FAILED right away). The message is shown to the user as is.
-export class MediaError extends UnrecoverableError {}
-
-const INVALID_MEDIA = "O arquivo não é uma mídia válida."
 const NO_AUDIO = "O vídeo não tem áudio."
 // Anything else (ffmpeg crash, R2, timeout): the user gets this, the real
 // error (ffmpeg stderr included) goes to the logs.
@@ -58,7 +53,7 @@ export const convertProcessor: JobProcessor<ClaimedConversion> = {
         }
 
         const outputPath = join(workDir, `out.${recipe.ext}`)
-        await runFfmpeg(source, recipe.args, outputPath, onEncoded)
+        await runFfmpeg(source, recipe.args, outputPath, onEncoded ? { onProgress: onEncoded } : {})
 
         return {
             outputPath,

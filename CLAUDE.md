@@ -66,9 +66,21 @@ Three presets, chosen at request time on the API and stored on the row (`preset`
 
 | Preset | CRF | Scale | x264 preset | Audio |
 |--------|-----|-------|-------------|-------|
-| `HIGH` (best quality) | 22 | keep | `slow` | 160k |
+| `HIGH` (best quality) | 22 | keep | `medium` | 160k |
 | `MID` (default) | 26 | ≤1080p | `faster` | 128k |
 | `LOW` (smallest file) | 30 | ≤720p | `veryfast` | 96k |
+
+Config and args in `src/ffmpeg/presets.ts` (`PRESET_CONFIG`); the decisions per job in `src/jobs/compress/processor.ts`:
+
+- **No fps cap** (product decision): the source frame rate is kept on every preset.
+- **HIGH is `medium`, not `slow`:** measured on a 1440p60 clip, 17% less CPU / 25% less wall time for a 2.9% bigger file at the same VMAF (96.77).
+- **Scale is `flags=bicubic`** (ffmpeg's default, spelled out): `bilinear`/`area` saved ~5% CPU but dropped VMAF 92.0 → 85.1/87.2.
+- **Maps:** `-map 0:V:0 -map 0:a:0? -sn -dn` — first non-cover-art video, first audio; timecode/data/subtitle tracks dropped.
+- **Audio copy:** source AAC at or under the preset's bitrate → `-c:a copy`.
+- **Fast path (remux):** the source video is "copyable" (H.264, yuv420p/yuvj420p, SDR, progressive, displayed height within the cap) **and** lean (video bits per pixel per frame ≤ `leanBpp`: HIGH 0.015, MID 0.01, LOW 0.006) → `-c:v copy` only, seconds instead of minutes. The thresholds sit below what each preset's own encode produced on a screen recording (most compressible content).
+- **Output ≥ source fallback:** if the encode is not smaller than the source and the source video is copyable, remux the source too and deliver the smaller file. A non-copyable source (HEVC, 10-bit, over the cap) keeps the encode even when bigger — it still buys H.264 compatibility.
+- **Content check:** no readable video stream → `MediaError` "O arquivo não é uma mídia válida." (no retries). Other compression errors still store the raw message.
+- **Timeout:** `encodeTimeoutMs` = frames × output megapixels / `mpPerSecond` (pessimistic x264 throughput on 2 Ampere cores) × 3, clamped to 15 min–4 h; unknown duration/fps → the 30 min default. Remuxes and conversions use the 30 min default.
 
 ## Conversion recipes
 
@@ -96,8 +108,8 @@ One file per job; the API validated the pair against its matrix (`conversion.for
 2. `claimCompression(id)` → guarded `QUEUED/PROCESSING → PROCESSING`, returns `{ sourceKey, preset, userId }` or `null` (skip duplicate).
 3. `job.updateProgress(0)` → SSE shows `PROCESSING`.
 4. Download `sourceKey` from R2 to a temp file.
-5. Probe the source duration (`src/ffmpeg/probe.ts`).
-6. Pick ffmpeg args by `preset`; run `ffmpeg` (with CPU limit, timeout/kill). ffmpeg's `-progress pipe:1` gives the encoded time → `job.updateProgress(encoded / duration)`.
+5. Probe the source (`src/ffmpeg/probe.ts`: duration, codec, size, fps, bitrate, pix_fmt, transfer, rotation, audio codec/bitrate); no video → `MediaError`.
+6. Already lean → remux; otherwise encode with the preset's args (CPU limit, dynamic timeout/kill), then fall back to a remux if the encode isn't smaller (see *Compression presets*). ffmpeg's `-progress pipe:1` gives the encoded time → `job.updateProgress(encoded / duration)`.
 7. Upload the output to `compressed/{userId}/{compressionId}` (streaming); read its size.
 8. `finalize({ compressionId, outputKey, outputSize })` → `COMPLETED`. Returning makes BullMQ emit `completed` → SSE shows `COMPLETED`.
 9. `finally`: delete temp files.
@@ -108,14 +120,14 @@ A conversion runs the same flow through `src/jobs/convert/processor.ts`: `claimC
 
 ### Progress
 
-- **Duration:** `probe.ts` runs `ffprobe` (JSON: format duration + stream types). Unknown duration (`N/A`, probe failure) → no live progress, the client just sees `PROCESSING` until the end.
+- **Duration:** `probe.ts` runs `ffprobe -show_format -show_streams` (JSON). Unknown duration (`N/A`, probe failure) → no live progress, the client just sees `PROCESSING` until the end.
 - **Encode:** `runFfmpeg(..., onProgress)` adds `-nostats -progress pipe:1` and reads `out_time_us` from stdout. Without `onProgress`, stdout stays ignored (a pipe nobody reads would stall ffmpeg).
 - **Reporter** (`src/progress.ts`): integer percent, sent only when it changes and at most once per second, **capped at 99** (100 is the `COMPLETED` status, after upload + finalize). Fire-and-forget: a Redis error is logged and never fails the job.
 - Progress covers the encode only; during download it sits at 0 and during upload at 99. With R2 both now go over the internet, so large files spend noticeable time there — a candidate for per-phase progress.
 
 ## Runtime sizing (VPS)
 
-The VPS has **4 vCPU / 18 GB**. Run **2 worker replicas** (`deploy.replicas: 2` in `compose.prod.yml`), **one job at a time each, across all queues**, each capped at **`cpus: "2"`** with ffmpeg `-threads 2` (`src/ffmpeg/spawn.ts`) and `nice 10` so Redis stays responsive. Do not raise `WORKER_CONCURRENCY` (= scheduler slots): two encodes on the same 2 CPUs just contend. Two containers rather than one with concurrency 2, so a crash/OOM only takes down one encode. Clean temp files always (one dir per job, removed in `finally`); `/tmp` disk has to fit, VPS-wide, **two** sources + outputs at once (plus the decoded PNG of a HEIC — tens of MB for a 12 MP photo).
+The VPS has **4 vCPU / 18 GB**. Run **2 worker replicas** (`deploy.replicas: 2` in `compose.prod.yml`), **one job at a time each, across all queues**, each capped at **`cpus: "2"`** with ffmpeg `-threads 2` for the decoder (before `-i`) and the encoder (after the args) plus `-filter_threads 2` (`src/ffmpeg/spawn.ts` — ffmpeg's "auto" counts the host's cores, not the quota) and `nice 10` so Redis stays responsive. Do not raise `WORKER_CONCURRENCY` (= scheduler slots): two encodes on the same 2 CPUs just contend. Two containers rather than one with concurrency 2, so a crash/OOM only takes down one encode. Clean temp files always (one dir per job, removed in `finally`); `/tmp` disk has to fit, VPS-wide, **two** sources + outputs at once (plus the decoded PNG of a HEIC — tens of MB for a 12 MP photo).
 
 Docker's default `stop_grace_period` is 10s, so a deploy SIGKILLs in-flight encodes (now up to two) before `scheduler.stop()` finishes; they recover through BullMQ's stalled-job handling.
 
@@ -123,9 +135,10 @@ Docker's default `stop_grace_period` is 10s, so a deploy SIGKILLs in-flight enco
 
 - `src/config/` — `env.ts` (zod), `constants.ts` (queue names), `types.ts`
 - `src/db/` — `connections.ts` (pg `Pool` + BullMQ ioredis connection), `queries.ts` (`claimCompression`/`claimConversion`, `finalize`/`markFailed` per table), `s3.ts` (streaming download/upload)
-- `src/ffmpeg/` — `presets.ts`, `filters.ts` (even-dimension scale, flatten on white), `spawn.ts` (run + timeout + nice + progress), `probe.ts` (ffprobe: duration + stream types)
+- `src/ffmpeg/` — `presets.ts` (preset config, encode/copy args, fast-path checks, encode timeout), `filters.ts` (even-dimension scale, flatten on white), `spawn.ts` (run + threads + timeout + nice + progress), `probe.ts` (ffprobe: duration + video/audio stream info)
 - `src/progress.ts` — throttled `job.updateProgress` reporter
-- `src/jobs/` — `run-job.ts` (generic per-job flow: claim, progress 0, temp dir, download, upload, finalize/markFailed, cleanup), `types.ts` (`JobProcessor`), `compress/processor.ts`, `convert/` (`processor.ts` + `MediaError`, `recipes.ts`)
+- `src/jobs/` — `run-job.ts` (generic per-job flow: claim, progress 0, temp dir, download, upload, finalize/markFailed, cleanup), `types.ts` (`JobProcessor`), `errors.ts` (`MediaError`), `compress/processor.ts` (fast path / encode / fallback), `convert/` (`processor.ts`, `recipes.ts`)
+- `src/bench.ts` — compression benchmark (file × preset → CSV: wall/CPU time, fps, size, VMAF, fast-path decision). Run it on the VPS inside the image, queue idle: `docker compose -f compose.prod.yml run --rm -v ~/corpus:/corpus worker node dist/bench.js /corpus > bench.csv`
 - `src/scheduler.ts` — single-slot scheduler: fetches jobs manually from every queue (round-robin), renews locks, moves them to completed/failed
 - `src/index.ts` — queue → handler wiring + graceful shutdown
 
