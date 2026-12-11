@@ -3,7 +3,7 @@ import { displaySize, type MediaInfo, type VideoStream } from "./probe"
 
 export type Preset = "HIGH" | "MID" | "LOW"
 
-// libx264 (x265 too costly at 2 CPUs per worker). -pix_fmt yuv420p +
+// libx264 (x265 too costly on the VPS's 4 CPUs). -pix_fmt yuv420p +
 // -movflags +faststart => broad playback + web streaming.
 export type PresetConfig = {
     crf: number
@@ -103,7 +103,7 @@ export function isAlreadyLean(cfg: PresetConfig, info: MediaInfo): boolean {
 const MIN_TIMEOUT_MS = 15 * 60 * 1000
 const MAX_TIMEOUT_MS = 4 * 60 * 60 * 1000
 // Headroom over the (already pessimistic) estimate: HEVC 10-bit decode, a
-// busy neighbour replica, a noisy source.
+// busy VPS (API/Redis), a noisy source.
 const TIMEOUT_HEADROOM = 3
 
 // Encode timeout sized to the work: frames x output pixels / throughput, x3,

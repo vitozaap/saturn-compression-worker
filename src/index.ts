@@ -9,7 +9,7 @@ import { convertProcessor } from "./jobs/convert/processor"
 import { runJob } from "./jobs/run-job"
 import { createScheduler } from "./scheduler"
 
-// Every queue this replica consumes; the scheduler runs one job at a time
+// Every queue this worker consumes; the scheduler runs one job at a time
 // across all of them (env.WORKER_CONCURRENCY slots).
 const scheduler = createScheduler(
     [

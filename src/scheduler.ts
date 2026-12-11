@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto"
 import { type Job, Worker } from "bullmq"
 import type { Redis } from "ioredis"
 
-// One encode per replica, whichever queue it comes from.
+// One encode per worker, whichever queue it comes from.
 //
 // Two regular BullMQ Workers (one per queue) would each fetch on their own, so
-// a replica could run a compression and a conversion at once on its 2 CPUs.
+// a worker could run a compression and a conversion at once on the same CPUs.
 // Neither in-process workaround holds:
 //   - a semaphore inside the processor: the job is already fetched and locked,
 //     so it sits "active" behind the local encode while the other replica idles;
@@ -41,7 +41,7 @@ type Entry = QueueHandler & { worker: Worker }
 
 export type SchedulerOptions = {
     connection: Redis
-    // Jobs this replica runs at once, across all queues.
+    // Jobs this worker runs at once, across all queues.
     slots: number
 }
 

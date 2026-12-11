@@ -9,9 +9,9 @@ import { env } from "../config/env"
 export const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000
 
 // Threads per ffmpeg component, matching the container's cpu quota (compose
-// cpus: "2" per replica: 2 workers x 2 CPUs on the 4-vCPU VPS). ffmpeg's
-// "auto" counts the HOST's cores, not the quota, so it would oversubscribe.
-const THREADS = "2"
+// cpus: "4": one worker with all 4 vCPUs of the VPS, one encode at a time).
+// See env.FFMPEG_THREADS.
+const THREADS = String(env.FFMPEG_THREADS)
 
 // Keep only the tail of stderr. ffmpeg can print a lot; the real error is
 // always at the end, and queries.markFailed slices to 2000 chars anyway.

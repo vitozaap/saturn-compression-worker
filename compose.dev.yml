@@ -19,7 +19,8 @@ services:
       DATABASE_URL: postgresql://proteu:proteu@db:5432/proteu
       S3_ENDPOINT: http://seaweedfs:8333
     networks: [proteu-net]
-    cpus: "2"
+    # Same quota as production (compose.prod.yml), matching FFMPEG_THREADS.
+    cpus: "4"
 
 networks:
   proteu-net:

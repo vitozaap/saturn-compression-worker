@@ -7,8 +7,8 @@
 // columns only say what the worker would have decided.
 //
 // Run it on the VPS, inside the worker image, so it gets the same ffmpeg and
-// the same cpu quota (cpus: "2") — with the queue idle, or the replicas
-// competing for the 4 cores skew it:
+// the same cpu quota (cpus: "4") — with the queue idle, or the worker
+// competing for the 4 cores skews it:
 //
 //   docker compose -f compose.prod.yml run --rm -v ~/corpus:/corpus worker \
 //       node dist/bench.js /corpus > bench.csv

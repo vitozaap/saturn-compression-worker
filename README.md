@@ -19,7 +19,7 @@ Usado em conjunto com [saturn-api](https://github.com/vitozaap/saturn-api). Os d
 
 ```mermaid
 flowchart LR
-    QC[fila compressions] -->|"{ compressionId }"| S[scheduler<br/>1 job por réplica,<br/>round-robin]
+    QC[fila compressions] -->|"{ compressionId }"| S[scheduler<br/>1 job por vez,<br/>round-robin]
     QV[fila conversions] -->|"{ conversionId }"| S
     S --> C[claim<br/>UPDATE guardado]
     C -->|null = duplicado, skip| X[fim]
@@ -33,13 +33,13 @@ flowchart LR
     Z --> E[BullMQ emite completed]
 ```
 
-Cada réplica pega **um job por vez, de qualquer uma das filas**: o `src/scheduler.ts` busca os jobs manualmente, alternando entre as filas, renova o lock enquanto o job roda e o move para `completed`/`failed`. O fluxo comum fica em `src/jobs/run-job.ts`; o que muda por fila (claim, ffmpeg, chave de saída, mensagem de erro) fica no processor de cada uma (`src/jobs/compress/`, `src/jobs/convert/`).
+Um único worker pega **um job por vez, de qualquer uma das filas**: o `src/scheduler.ts` busca os jobs manualmente, alternando entre as filas, renova o lock enquanto o job roda e o move para `completed`/`failed`. O fluxo comum fica em `src/jobs/run-job.ts`; o que muda por fila (claim, ffmpeg, chave de saída, mensagem de erro) fica no processor de cada uma (`src/jobs/compress/`, `src/jobs/convert/`).
 
 Por job:
 
 1. **Claim idempotente** roda `UPDATE ... SET status = 'PROCESSING' WHERE id = $1 AND status IN ('QUEUED','PROCESSING') RETURNING ...`. Se não retorna row, o job é uma entrega duplicada (já `COMPLETED`/`FAILED`) e é ignorado. `PROCESSING` entra no guard pra permitir retry do BullMQ re-entrar no mesmo job.
 2. **Download streaming** fonte vai do R2 direto pro disco usando `pipeline()`; o vídeo nunca é bufferizado inteiro na RAM (pode ter fontes muito grandes).
-3. **ffmpeg** 9.1 estático (copiado da imagem `mwader/static-ffmpeg` no `Dockerfile`), chamado via `child_process.spawn`, com `-threads 2` no decoder e no encoder (a cota do container), timeout proporcional ao vídeo + `SIGKILL` (input corrompido não pode segurar o slot pra sempre), prioridade reduzida (`nice`) pra não precarizar performance de API/Redis na mesma VPS.
+3. **ffmpeg** 9.1 estático (copiado da imagem `mwader/static-ffmpeg` no `Dockerfile`), chamado via `child_process.spawn`, com `-threads $FFMPEG_THREADS` (padrão 4) no decoder, nos filtros e no encoder (a cota do container), timeout proporcional ao vídeo + `SIGKILL` (input corrompido não pode segurar o slot pra sempre), prioridade reduzida (`nice`) pra não precarizar performance de API/Redis na mesma VPS.
 4. **Progresso** — a duração da fonte vem do `ffprobe`; durante o encode, `-progress pipe:1` dá o tempo já codificado e o worker manda `job.updateProgress(%)`: só quando o inteiro muda, no máximo 1x por segundo, travado em 99 (o 100 é o `COMPLETED`). Sem duração conhecida, segue sem progresso.
 5. **Upload multipart streaming** pelo package `@aws-sdk/lib-storage` sobe o resultado sem bufferizar.
 6. **Finalize** seta status `COMPLETED` + `outputKey`/`outputSize` (`BigInt` — tamanho de vídeo estoura `Number`). Só depois disso o job retorna e o BullMQ emite `completed`, então a API já lê a row no estado final.
@@ -50,11 +50,11 @@ Por job:
 
 - **Graceful shutdown** — `SIGTERM`/`SIGINT` → `scheduler.stop()` para de buscar jobs e espera o encode em andamento terminar antes de derrubar o processo, depois drena pool do Postgres e conexões Redis. O Docker só espera 10 s (`stop_grace_period` padrão): um encode mais longo é morto no deploy e volta pela recuperação de jobs travados (stalled) do BullMQ.
 - **Progresso best-effort** — falha no `updateProgress` só é logada, nunca derruba nem atrasa o encode.
-- **Um job por réplica, somando todas as filas** — cada réplica tem 2 vCPU: dois ffmpeg simultâneos brigam pelos mesmos cores e ambos ficam mais lentos. O `src/scheduler.ts` busca os jobs manualmente (round-robin entre as filas) para garantir isso.
+- **Um worker, um job por vez, somando todas as filas** — o worker tem as 4 vCPU da VPS e entrega todas pra um único encode, pra cada vídeo ficar pronto o mais rápido possível; dois ffmpeg simultâneos só brigariam pelos mesmos cores. O `src/scheduler.ts` busca os jobs manualmente (round-robin entre as filas) para garantir isso.
 
 ## Presets de compressão
 
-Nomeados por qualidade de saída (libx264 — x265 é caro demais pra 2 vCPU). Saída sempre `.mp4` com `+faststart` (streaming web) e `yuv420p` (compatibilidade ampla). O scale limita a **altura**, mantém aspect ratio e nunca faz upscale.
+Nomeados por qualidade de saída (libx264 — x265 é caro demais pras 4 vCPU da VPS). Saída sempre `.mp4` com `+faststart` (streaming web) e `yuv420p` (compatibilidade ampla). O scale limita a **altura**, mantém aspect ratio e nunca faz upscale.
 
 | Preset | CRF | Resolução | x264 preset | Áudio |
 |--------|-----|-----------|-------------|-------|
@@ -132,7 +132,8 @@ npm run dev:infra
 | `S3_ENDPOINT` | R2: `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` (sem o bucket); local, o SeaweedFS em `http://localhost:8333` |
 | `BUCKET` | Bucket dos vídeos no R2; local, `proteu-dev` no SeaweedFS |
 | `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | Chaves de um token de API do R2 (Object Read & Write no bucket) |
-| `WORKER_CONCURRENCY` | Jobs simultâneos por réplica, somando as duas filas (padrão e recomendado: `1`) |
+| `WORKER_CONCURRENCY` | Jobs simultâneos do worker, somando as duas filas (padrão e recomendado: `1`) |
+| `FFMPEG_THREADS` | Threads do ffmpeg por encode (decoder, filtros e encoder); igual ao `cpus` do container (padrão: `4`) |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | Opcional: caminho dos binários (padrão: os do `PATH`) |
 
 O ffmpeg do brew não tem `libwebp`: saída WEBP só funciona na imagem Docker (`npm run dev:infra`).
