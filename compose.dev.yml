@@ -1,15 +1,26 @@
+# The worker in a container, against the API repo's local infra (its
+# compose.dev.yml: queue, db, seaweedfs on the proteu-net network — bring that
+# up first). Uses the image's ffmpeg 9.1, which has libwebp (brew's doesn't).
+#
+#   npm run dev:infra
+#
+# Reads .env.local like `npm run dev`; only the hosts change, since inside the
+# network the services are reached by name instead of localhost.
 services:
   worker:
     container_name: worker
-    
     build:
       context: .
       dockerfile: Dockerfile
     restart: always
     env_file: .env.local
-    networks: [saturn-net]
-    cpus: "3"
+    environment:
+      WORKER_QUEUE_URL: redis://queue:6379
+      DATABASE_URL: postgresql://proteu:proteu@db:5432/proteu
+      S3_ENDPOINT: http://seaweedfs:8333
+    networks: [proteu-net]
+    cpus: "2"
 
 networks:
-  saturn-net:
+  proteu-net:
     external: true

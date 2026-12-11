@@ -25,7 +25,7 @@ It is a **separate repo** from the control-plane API (`saturn-api`). This worker
 - **Queue:** `bullmq` (consume) + `ioredis`.
 - **Database:** **`pg`** (native driver, raw SQL — no Prisma). The DB surface is tiny (4 queries), so a generated client / schema duplication isn't worth it.
 - **Object storage:** Cloudflare R2 through its S3 API — `@aws-sdk/client-s3` + `@aws-sdk/lib-storage` (streaming up/download for large files). Client in `src/db/s3.ts`: `region: "auto"`, path-style, checksums only `WHEN_REQUIRED` (R2's checksum support differs from S3's).
-- **ffmpeg:** **9.1**, static `ffmpeg` + `ffprobe` copied into the image from `mwader/static-ffmpeg` (pinned by digest in the `Dockerfile`; fully static, libc included, so they run on alpine). Spawned via `child_process` (no wrapper lib), binaries from `FFMPEG_PATH`/`FFPROBE_PATH` (default: `ffmpeg`/`ffprobe` on `PATH`). 7.1+ is required to read HEIC (HEIF tile grids). Locally, `brew install ffmpeg` — but brew's build has **no `libwebp`**, so WEBP output only works in the image (`docker compose -f compose.dev.yml`).
+- **ffmpeg:** **9.1**, static `ffmpeg` + `ffprobe` copied into the image from `mwader/static-ffmpeg` (pinned by digest in the `Dockerfile`; fully static, libc included, so they run on alpine). Spawned via `child_process` (no wrapper lib), binaries from `FFMPEG_PATH`/`FFPROBE_PATH` (default: `ffmpeg`/`ffprobe` on `PATH`). 7.1+ is required to read HEIC (HEIF tile grids). Locally, `brew install ffmpeg` — but brew's build has **no `libwebp`**, so WEBP output only works in the image (`npm run dev:infra`).
 - **Validation:** `zod` (env). **Errors:** `@sentry/node`.
 - **Lint/format:** Biome (`biome.jsonc`) — 4 spaces, no semicolons, double quotes, 120 cols; only TS/JS/JSON formatted (Markdown/YAML off, JSON at 2 spaces); organize-imports off. ffmpeg argument arrays carry `// biome-ignore format` so each flag stays next to its value — keep that when adding args.
 
@@ -145,7 +145,8 @@ Docker's default `stop_grace_period` is 10s, so a deploy SIGKILLs in-flight enco
 ## Common commands
 
 ```bash
-npm run dev        # node --watch + tsx, loads .env
+npm run dev        # node --watch + tsx, loads .env.local only (never .env)
+npm run dev:infra  # worker in a container on the API's proteu-net (compose.dev.yml), image ffmpeg
 npm run build      # tsc -> dist/
 npm run start      # node dist/index.js
 npm run typecheck  # tsc --noEmit

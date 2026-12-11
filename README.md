@@ -109,30 +109,33 @@ Um arquivo por job. A API valida o par origem → destino contra a matriz dela a
 
 ## Rodando localmente
 
-Pré-requisitos: Node 24+, ffmpeg 7.1+ no `PATH` (`brew install ffmpeg`; ou aponte `FFMPEG_PATH`), Postgres e Redis acessíveis (o `compose.dev.yml` do [saturn-api](https://github.com/vitozaap/saturn-api) sobe os dois) e o bucket de dev no R2.
+Pré-requisitos: Node 24+, ffmpeg 7.1+ no `PATH` (`brew install ffmpeg`; ou aponte `FFMPEG_PATH`) e a infra local do [saturn-api](https://github.com/vitozaap/saturn-api) de pé (`npm run dev:infra` lá: Postgres, Redis e SeaweedFS no lugar do R2, com as migrations aplicadas).
 
 ```bash
 # 1. Dependências (o ffmpeg vem do sistema: brew install ffmpeg)
 npm ci
 
-# 2. Ambiente
-cp .env.example .env   # preencha as variáveis abaixo
+# 2. Ambiente (já aponta pra infra local da API, sem serviços em nuvem)
+cp .env.example .env.local
 
-# 3. Watch mode
+# 3. Watch mode no host (lê só o .env.local)
 npm run dev
+
+# ou: em container, com o ffmpeg da imagem, na rede proteu-net da API
+npm run dev:infra
 ```
 
 | Variável | Descrição |
 |----------|-----------|
 | `WORKER_QUEUE_URL` | Redis do BullMQ: jobs, progresso e eventos (`redis://worker:<senha>@redis:6379` na VPS; `redis://localhost:6379` local) |
 | `DATABASE_URL` | Postgres compartilhado com a API (`sslmode=require` no Neon) |
-| `S3_ENDPOINT` | R2: `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` (sem o bucket) |
-| `BUCKET` | Bucket dos vídeos no R2 (dev usa um bucket próprio) |
+| `S3_ENDPOINT` | R2: `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` (sem o bucket); local, o SeaweedFS em `http://localhost:8333` |
+| `BUCKET` | Bucket dos vídeos no R2; local, `proteu-dev` no SeaweedFS |
 | `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | Chaves de um token de API do R2 (Object Read & Write no bucket) |
 | `WORKER_CONCURRENCY` | Jobs simultâneos por réplica, somando as duas filas (padrão e recomendado: `1`) |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | Opcional: caminho dos binários (padrão: os do `PATH`) |
 
-O ffmpeg do brew não tem `libwebp`: saída WEBP só funciona na imagem Docker (`docker compose -f compose.dev.yml`).
+O ffmpeg do brew não tem `libwebp`: saída WEBP só funciona na imagem Docker (`npm run dev:infra`).
 
 Outros comandos:
 
