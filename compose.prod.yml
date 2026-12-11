@@ -1,18 +1,18 @@
 services:
   worker:
-    # No container_name: a fixed name would block the replicas below. Compose
-    # names them saturn-worker-worker-1 / -2.
+    # No container_name: Compose names it saturn-worker-worker-1 (the name the
+    # replicas had), so scaling back up later needs no rename.
     image: ghcr.io/vitozaap/saturn-compression-worker:latest
     restart: always
     env_file: .env
     networks: [saturn-net]
-    # 4-vCPU VPS: 2 workers x 2 CPUs, one encode each (WORKER_CONCURRENCY=1),
-    # from whichever queue has a job (src/scheduler.ts).
-    # cpus applies per container; ffmpeg's -threads 2 (src/ffmpeg/spawn.ts)
-    # matches it.
-    cpus: "2"
-    deploy:
-      replicas: 2
+    # 4-vCPU VPS: ONE worker with all 4 CPUs, one encode at a time
+    # (WORKER_CONCURRENCY=1) from whichever queue has a job (src/scheduler.ts),
+    # so each encode finishes as fast as possible. FFMPEG_THREADS must match
+    # cpus; ffmpeg runs at nice 10, so Redis on the same VPS stays responsive.
+    cpus: "4"
+    environment:
+      FFMPEG_THREADS: 4
 
 networks:
   saturn-net:

@@ -10,9 +10,15 @@ const envSchema = z.object({
     S3_ACCESS_KEY_ID: z.string().nonempty(),
     S3_SECRET_ACCESS_KEY: z.string().nonempty(),
     BUCKET: z.string().nonempty(),
-    // Slots: jobs this replica runs at once, across ALL queues (src/scheduler.ts).
-    // Keep 1: two encodes on the container's 2 CPUs just contend.
+    // Slots: jobs this worker runs at once, across ALL queues (src/scheduler.ts).
+    // Keep 1: the single worker gives all its CPUs to one encode (FFMPEG_THREADS),
+    // so a second encode would only contend for them.
     WORKER_CONCURRENCY: z.coerce.number().int().positive().default(1),
+    // ffmpeg threads for the decoder, the filters and the encoder
+    // (src/ffmpeg/spawn.ts). Match the container's cpu quota (compose `cpus`):
+    // ffmpeg's "auto" counts the HOST's cores, not the quota, so it would
+    // oversubscribe.
+    FFMPEG_THREADS: z.coerce.number().int().positive().default(4),
     // ffmpeg/ffprobe binaries. Default: the one on PATH — the image copies the static
     // build to /usr/local/bin (Dockerfile); locally, `brew install ffmpeg`.
     FFMPEG_PATH: z.string().nonempty().default("ffmpeg"),

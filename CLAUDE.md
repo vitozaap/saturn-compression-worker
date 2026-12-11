@@ -62,7 +62,7 @@ Conventions when writing raw SQL against it:
 
 ## Compression presets
 
-Three presets, chosen at request time on the API and stored on the row (`preset`). Named by **output quality** (libx264, not x265 — x265 is too CPU-costly at 2 CPUs per worker):
+Three presets, chosen at request time on the API and stored on the row (`preset`). Named by **output quality** (libx264, not x265 — x265 is too CPU-costly on the VPS's 4 CPUs):
 
 | Preset | CRF | Scale | x264 preset | Audio |
 |--------|-----|-------|-------------|-------|
@@ -127,7 +127,7 @@ A conversion runs the same flow through `src/jobs/convert/processor.ts`: `claimC
 
 ## Runtime sizing (VPS)
 
-The VPS has **4 vCPU / 18 GB**. Run **2 worker replicas** (`deploy.replicas: 2` in `compose.prod.yml`), **one job at a time each, across all queues**, each capped at **`cpus: "2"`** with ffmpeg `-threads 2` for the decoder (before `-i`) and the encoder (after the args) plus `-filter_threads 2` (`src/ffmpeg/spawn.ts` — ffmpeg's "auto" counts the host's cores, not the quota) and `nice 10` so Redis stays responsive. Do not raise `WORKER_CONCURRENCY` (= scheduler slots): two encodes on the same 2 CPUs just contend. Two containers rather than one with concurrency 2, so a crash/OOM only takes down one encode. Clean temp files always (one dir per job, removed in `finally`); `/tmp` disk has to fit, VPS-wide, **two** sources + outputs at once (plus the decoded PNG of a HEIC — tens of MB for a 12 MP photo).
+The VPS has **4 vCPU / 18 GB**. Run **one worker** (no `deploy.replicas` in `compose.prod.yml`), **one job at a time, across all queues**, capped at **`cpus: "4"`** so each encode gets the whole VPS and finishes as fast as possible (speed per video over parallel jobs). ffmpeg uses `-threads $FFMPEG_THREADS` (default 4, must match `cpus`) for the decoder (before `-i`) and the encoder (after the args) plus `-filter_threads` (`src/ffmpeg/spawn.ts` — ffmpeg's "auto" counts the host's cores, not the quota) and `nice 10` so Redis stays responsive. Do not raise `WORKER_CONCURRENCY` (= scheduler slots): two encodes on the same 4 CPUs just contend. Clean temp files always (one dir per job, removed in `finally`); `/tmp` disk has to fit one source + output at a time (plus the decoded PNG of a HEIC — tens of MB for a 12 MP photo).
 
 Docker's default `stop_grace_period` is 10s, so a deploy SIGKILLs in-flight encodes (now up to two) before `scheduler.stop()` finishes; they recover through BullMQ's stalled-job handling.
 
@@ -163,7 +163,8 @@ DATABASE_URL        # same Postgres as the API (SSL for Neon: sslmode=require)
 S3_ENDPOINT         # R2: https://<ACCOUNT_ID>.r2.cloudflarestorage.com (no bucket)
 BUCKET              # R2 bucket (dev uses its own bucket)
 S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY  # R2 API token, Object Read & Write on BUCKET
-WORKER_CONCURRENCY  # scheduler slots per replica, across all queues; default 1, keep 1
+WORKER_CONCURRENCY  # scheduler slots, across all queues; default 1, keep 1
+FFMPEG_THREADS      # ffmpeg threads per encode; default 4, match compose cpus
 FFMPEG_PATH, FFPROBE_PATH  # optional; default: ffmpeg/ffprobe on PATH
 ```
 
